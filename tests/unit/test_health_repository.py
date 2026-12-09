@@ -152,3 +152,30 @@ async def test_health_repository_reset_tracker_no_rows_is_noop(tmp_path: Path) -
 
     # Must complete without raising
     await repo.reset_tracker("nonexistent_tracker")
+
+
+@pytest.mark.asyncio
+async def test_health_repository_parses_negative_and_positive_tz_offsets(tmp_path: Path) -> None:
+    from datetime import timezone
+
+    db_path = str(tmp_path / "h.db")
+    await init_schema(db_path)
+    repo = HealthRepository(db_path)
+
+    tz_minus5 = timezone(timedelta(hours=-5))
+    until_future = datetime.now(UTC).astimezone(tz_minus5) + timedelta(hours=1)
+    await repo.set_quarantine("dhl", "", until_future)
+    assert await repo.is_quarantined("dhl", "") is True
+    assert await repo.count_quarantined() == 1
+
+    # Expired positive-offset string must not count as quarantined.
+    tz_plus2 = timezone(timedelta(hours=2))
+    expired_plus2 = (datetime.now(UTC) - timedelta(minutes=5)).astimezone(tz_plus2)
+    async with __import__("aiosqlite").connect(db_path) as conn:
+        await conn.execute(
+            "UPDATE tracker_health SET quarantine_until = ? WHERE tracker_id = 'dhl'",
+            (expired_plus2.isoformat(),),
+        )
+        await conn.commit()
+    assert await repo.is_quarantined("dhl", "") is False
+    assert await repo.count_quarantined() == 0

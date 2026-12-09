@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import aiosqlite
 
@@ -60,7 +60,19 @@ def sql_ts(when: datetime) -> str:
     return when.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def utc_iso(when: datetime) -> str:
+    """Format a datetime as UTC ISO-8601 (preserving microseconds)."""
+    normalized = when.astimezone(UTC) if when.tzinfo is not None else when.replace(tzinfo=UTC)
+    return normalized.isoformat()
+
+
 async def _delete_user_rows(conn: aiosqlite.Connection, user_id: int) -> None:
+    await conn.execute(
+        "DELETE FROM tracker_health WHERE tracking_id != '' "
+        "AND tracking_id IN (SELECT tracking_number FROM parcels WHERE user_id = ?) "
+        "AND tracking_id NOT IN (SELECT tracking_number FROM parcels WHERE user_id != ? AND is_active = 1)",
+        (user_id, user_id),
+    )
     for table in _USER_DATA_TABLES:
         await conn.execute(
             f"DELETE FROM {table} WHERE user_id = ?",  # noqa: S608  # nosec B608 — fixed table names
@@ -68,7 +80,10 @@ async def _delete_user_rows(conn: aiosqlite.Connection, user_id: int) -> None:
         )
     # The pre-0.3 language column: older versions wrote it, and the startup
     # migration copies it into user_language, which would bring the choice back.
-    await conn.execute("UPDATE allowed_users SET language = 'en' WHERE user_id = ?", (user_id,))
+    await conn.execute(
+        "UPDATE allowed_users SET language = 'en', username = NULL WHERE user_id = ?",
+        (user_id,),
+    )
 
 
 class UserRepository:
@@ -205,6 +220,8 @@ class ParcelRepository:
                     "THEN NULL ELSE last_event END, "
                     "last_event_time = CASE WHEN status IN ('Delivered', 'Expired') "
                     "THEN NULL ELSE last_event_time END, "
+                    "last_location = CASE WHEN status IN ('Delivered', 'Expired') "
+                    "THEN NULL ELSE last_location END, "
                     "last_check_at = NULL, "
                     "last_change_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
                     "WHERE user_id = ? AND tracking_number = ? AND is_active = 0",
@@ -312,7 +329,7 @@ class ParcelRepository:
             await conn.execute(
                 "UPDATE parcels SET last_check_at = ? "
                 "WHERE tracking_number = ? AND (user_id = ? OR ? IS NULL)",
-                (when.isoformat(), tracking_number, *_owner_params(user_id)),
+                (utc_iso(when), tracking_number, *_owner_params(user_id)),
             )
             await conn.commit()
 
@@ -357,49 +374,54 @@ class ParcelRepository:
 
         Returns the newly-inserted events in input order.
         """
-        async with get_connection(self._db_path) as conn:
-            cursor = await conn.execute(
-                "SELECT event_time, event_description FROM tracking_history "
-                "WHERE tracking_number = ? AND (user_id = ? OR ? IS NULL)",
-                (tracking_number, *_owner_params(user_id)),
-            )
-            seen = {
-                (row["event_time"] or "", row["event_description"] or "")
-                for row in await cursor.fetchall()
-            }
-            new_events: list[TrackingEvent] = []
-            for ev in events:
-                key = (ev.time or "", ev.description or "")
-                if key in seen:
-                    continue
-                seen.add(key)
-                # Insert only while the parcel exists: a /forgetme or a removal that
-                # lands during a carrier check must not leave orphan history behind.
+        async with get_connection(self._db_path, isolation_level=None) as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
                 cursor = await conn.execute(
-                    """
-                    INSERT INTO tracking_history
-                      (tracking_number, user_id, event_time, event_description, location, carrier)
-                    SELECT ?, ?, ?, ?, ?, ?
-                    WHERE EXISTS (
-                      SELECT 1 FROM parcels
-                      WHERE tracking_number = ? AND (user_id = ? OR ? IS NULL)
-                    )
-                    """,
-                    (
-                        tracking_number,
-                        user_id,
-                        ev.time,
-                        ev.description,
-                        ev.location,
-                        ev.carrier,
-                        tracking_number,
-                        *_owner_params(user_id),
-                    ),
+                    "SELECT event_time, event_description FROM tracking_history "
+                    "WHERE tracking_number = ? AND (user_id = ? OR ? IS NULL)",
+                    (tracking_number, *_owner_params(user_id)),
                 )
-                if cursor.rowcount != 1:
-                    break
-                new_events.append(ev)
-            await conn.commit()
+                seen = {
+                    (row["event_time"] or "", row["event_description"] or "")
+                    for row in await cursor.fetchall()
+                }
+                new_events: list[TrackingEvent] = []
+                for ev in events:
+                    key = (ev.time or "", ev.description or "")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    # Insert only while the parcel exists: a /forgetme or a removal that
+                    # lands during a carrier check must not leave orphan history behind.
+                    cursor = await conn.execute(
+                        """
+                        INSERT INTO tracking_history
+                          (tracking_number, user_id, event_time, event_description, location, carrier)
+                        SELECT ?, ?, ?, ?, ?, ?
+                        WHERE EXISTS (
+                          SELECT 1 FROM parcels
+                          WHERE tracking_number = ? AND (user_id = ? OR ? IS NULL)
+                        )
+                        """,
+                        (
+                            tracking_number,
+                            user_id,
+                            ev.time,
+                            ev.description,
+                            ev.location,
+                            ev.carrier,
+                            tracking_number,
+                            *_owner_params(user_id),
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        break
+                    new_events.append(ev)
+                await conn.execute("COMMIT")
+            except Exception:
+                await conn.execute("ROLLBACK")
+                raise
         return new_events
 
     async def get_unnotified(
@@ -504,7 +526,7 @@ class ParcelRepository:
                 "WHERE tracking_number = ? AND (user_id = ? OR ? IS NULL)",
                 (
                     ShipmentStatus.DELIVERED.value,
-                    when.isoformat(),
+                    utc_iso(when),
                     tracking_number,
                     *_owner_params(user_id),
                 ),
@@ -528,20 +550,31 @@ class ParcelRepository:
         ``days <= 0`` disables the purge."""
         if days <= 0:
             return 0
-        cutoff = f"-{int(days)} days"
+        cutoff_ts = sql_ts(datetime.now(UTC) - timedelta(days=int(days)))
         stale = (
-            "SELECT user_id, tracking_number FROM parcels "
-            "WHERE is_active = 0 AND updated_at < datetime('now', ?)"
+            "SELECT user_id, tracking_number FROM parcels WHERE is_active = 0 AND updated_at < ?"
         )
         async with get_connection(self._db_path) as conn:
             for table in ("tracking_history", "notification_cooldown_log"):
                 await conn.execute(
                     f"DELETE FROM {table} WHERE (user_id, tracking_number) IN ({stale})",  # noqa: S608  # nosec B608 — fixed table names
-                    (cutoff,),
+                    (cutoff_ts,),
                 )
             cursor = await conn.execute(
-                "DELETE FROM parcels WHERE is_active = 0 AND updated_at < datetime('now', ?)",
-                (cutoff,),
+                "DELETE FROM parcels WHERE is_active = 0 AND updated_at < ?",
+                (cutoff_ts,),
+            )
+            await conn.execute(
+                "DELETE FROM notification_cooldown_log "
+                "WHERE NOT EXISTS ("
+                "  SELECT 1 FROM parcels p "
+                "  WHERE p.user_id = notification_cooldown_log.user_id "
+                "    AND p.tracking_number = notification_cooldown_log.tracking_number"
+                ")"
+            )
+            await conn.execute(
+                "DELETE FROM tracker_health WHERE tracking_id != '' "
+                "AND tracking_id NOT IN (SELECT tracking_number FROM parcels WHERE is_active = 1)"
             )
             await conn.commit()
             return int(cursor.rowcount or 0)
@@ -734,6 +767,12 @@ class ParcelRepository:
                 "DELETE FROM parcels WHERE tracking_number = ? AND user_id = ?",
                 (tracking_number, user_id),
             )
+            if cursor.rowcount:
+                await conn.execute(
+                    "DELETE FROM tracker_health WHERE tracking_id = ? AND tracking_id != '' "
+                    "AND NOT EXISTS (SELECT 1 FROM parcels WHERE tracking_number = ? AND is_active = 1)",
+                    (tracking_number, tracking_number),
+                )
             await conn.commit()
             return bool(cursor.rowcount)
 
@@ -752,17 +791,26 @@ def _load_tags(raw: str | None) -> list[str]:
     return [str(t) for t in value] if isinstance(value, list) else []
 
 
-def _parse_ts(raw: str | None) -> datetime | None:
+def parse_ts(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 or SQLite UTC timestamp into a timezone-aware UTC datetime."""
     if not raw:
         return None
-    cleaned = raw.replace("T", " ").split("+")[0].split("Z")[0].strip()
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            dt = datetime.strptime(cleaned, fmt)  # noqa: DTZ007
-        except ValueError:
-            continue
-        return dt.replace(tzinfo=UTC)
-    return None
+    text = raw.strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(text, fmt)  # noqa: DTZ007
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+_parse_ts = parse_ts
 
 
 def _row_to_parcel(row: aiosqlite.Row) -> Parcel:

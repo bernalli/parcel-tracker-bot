@@ -43,3 +43,45 @@ async def test_remove_user_erases_all_personal_data(tmp_path: Path) -> None:
     assert await users.remove_user(VICTIM) is True
     assert set((await _counts(db, VICTIM)).values()) == {0}
     assert set((await _counts(db, OTHER)).values()) == {1}
+
+
+async def test_erasure_and_delete_clean_tracker_health_and_prevent_cooldown_orphan(
+    tmp_path: Path,
+) -> None:
+    from parcel_tracker.db.health_repository import HealthRepository
+
+    db = str(tmp_path / "bot.db")
+    await init_schema(db)
+    users = UserRepository(db)
+    repo = ParcelRepository(db)
+    prefs = NotificationRepository(db)
+    health = HealthRepository(db)
+
+    await users.add_user(user_id=VICTIM, added_by=1, username="victim_handle")
+    await repo.create(Parcel(tracking_number="ONLY_VICTIM", user_id=VICTIM))
+    await repo.create(Parcel(tracking_number="SHARED_CODE", user_id=VICTIM))
+    await repo.create(Parcel(tracking_number="SHARED_CODE", user_id=OTHER))
+    await health.record_failure("dhl", "ONLY_VICTIM")
+    await health.record_failure("dhl", "SHARED_CODE")
+
+    await users.erase_user_data(VICTIM)
+    # ONLY_VICTIM health row must be deleted; SHARED_CODE (still active for OTHER) stays.
+    assert await health.get_state("dhl", "ONLY_VICTIM") is None
+    assert await health.get_state("dhl", "SHARED_CODE") is not None
+
+    # allowed_users.username must be cleared on erase_user_data.
+    async with get_connection(db) as conn:
+        cur = await conn.execute(
+            "SELECT username, language FROM allowed_users WHERE user_id = ?", (VICTIM,)
+        )
+        row = await cur.fetchone()
+    assert row is not None and row["username"] is None and row["language"] == "en"
+
+    # Any orphan cooldown row left behind is cleaned up by purge_inactive_older_than.
+    await prefs.upsert_cooldown(VICTIM, "ONLY_VICTIM", "InTransit")
+    await repo.purge_inactive_older_than(days=1)
+    assert await prefs.get_last_sent(VICTIM, "ONLY_VICTIM", "InTransit") is None
+
+    # delete_for_user on OTHER's remaining parcel also cleans SHARED_CODE from tracker_health.
+    assert await repo.delete_for_user("SHARED_CODE", user_id=OTHER) is True
+    assert await health.get_state("dhl", "SHARED_CODE") is None

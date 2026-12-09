@@ -147,18 +147,24 @@ async def init_schema(db_path: str) -> None:
     """Create tables and indexes if they don't exist; enable WAL mode."""
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
-    async with aiosqlite.connect(db_path) as conn:
+    async with aiosqlite.connect(db_path, isolation_level=None) as conn:
         await conn.execute("PRAGMA journal_mode=WAL")
-        for statement in SCHEMA_STATEMENTS:
-            await conn.execute(statement)
-        await _add_parcels_last_check_at(conn)
-        await _add_allowed_users_language(conn)
-        await _add_parcels_v2_columns(conn)
-        await _add_tracking_history_notified(conn)
-        await _migrate_to_per_user_uniqueness(conn)
-        await _copy_language_choices(conn)
-        await _add_parcels_seller_columns(conn)
-        await conn.commit()
+        await conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in SCHEMA_STATEMENTS:
+                await conn.execute(statement)
+            await _add_parcels_last_check_at(conn)
+            await _add_allowed_users_language(conn)
+            await _add_parcels_v2_columns(conn)
+            await _add_tracking_history_notified(conn)
+            await _migrate_to_per_user_uniqueness(conn)
+            await _copy_language_choices(conn)
+            await _add_parcels_seller_columns(conn)
+            await conn.execute("COMMIT")
+        except Exception:
+            await conn.execute("ROLLBACK")
+            raise
 
 
 # Seller metadata and lifecycle columns added in v0.4 (name → SQL type).
@@ -364,9 +370,11 @@ _BUSY_TIMEOUT_MS = 5000
 
 
 @asynccontextmanager
-async def get_connection(db_path: str) -> AsyncIterator[aiosqlite.Connection]:
+async def get_connection(
+    db_path: str, *, isolation_level: str | None = ""
+) -> AsyncIterator[aiosqlite.Connection]:
     """Yield an aiosqlite connection with row_factory set to aiosqlite.Row."""
-    async with aiosqlite.connect(db_path) as conn:
+    async with aiosqlite.connect(db_path, isolation_level=isolation_level) as conn:
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA journal_mode=WAL")
         await conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
