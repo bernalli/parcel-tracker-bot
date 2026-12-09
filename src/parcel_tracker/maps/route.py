@@ -33,7 +33,7 @@ def parse_event_dt(raw: str | None) -> datetime | None:
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
         return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt
-    except ValueError:
+    except (ValueError, OverflowError):
         pass
     for fmt in _DOT_FORMATS:
         try:

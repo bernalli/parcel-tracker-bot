@@ -184,6 +184,8 @@ class DhlApiTracker(AbstractTracker):
         latest_text = _event_text(latest) or (events[0].description if events else "")
         raw_code = latest.get("statusCode")
         status = map_status(raw_code if isinstance(raw_code, str) else None, latest_text)
+        if status is ShipmentStatus.NOT_FOUND and not events and not latest_text:
+            return TrackingResult(tracking_number=tracking_id, found=False)
         return TrackingResult(
             tracking_number=tracking_id,
             found=True,

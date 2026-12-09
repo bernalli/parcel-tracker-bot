@@ -114,6 +114,12 @@ class UnsafeRedirectError(httpx.RequestError):
 
 
 _SENSITIVE_REDIRECT_HEADERS = ("authorization", "dhl-api-key", "17token", "x-api-key")
+_TRANSITION_IPV6 = (
+    ipaddress.ip_network("64:ff9b::/96"),  # NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),  # NAT64 local-use prefix
+    ipaddress.ip_network("2002::/16"),  # 6to4
+    ipaddress.ip_network("2001::/32"),  # Teredo
+)
 
 
 class _BlockedAddressError(Exception):
@@ -122,8 +128,11 @@ class _BlockedAddressError(Exception):
 
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """True when ``ip`` is globally routable (excluding multicast/reserved/mapped-private)."""
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _is_public_ip(ip.ipv4_mapped)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_public_ip(ip.ipv4_mapped)
+        if any(ip in net for net in _TRANSITION_IPV6):
+            return False
     return ip.is_global and not ip.is_multicast and not ip.is_unspecified and not ip.is_reserved
 
 
@@ -348,25 +357,42 @@ async def _read_zlib_capped(
                 else:
                     buf = b""
         if saw_data:
-            flushed = dec.flush(max(1, max_bytes - len(body) + 1))
-            body += flushed
-            if len(body) > max_bytes:
-                raise ResponseTooLargeError(
-                    f"response exceeds {max_bytes} bytes", request=response.request
-                )
+            _flush_zlib(dec, body, max_bytes, response.request)
     except zlib.error as exc:
         raise httpx.DecodingError(str(exc), request=response.request) from exc
     return body
 
 
-def _single_zlib_encoding(response: httpx.Response) -> tuple[int, bool] | None:
-    """Return ``(wbits, allow_raw_deflate)`` when Content-Encoding is single gzip/deflate."""
-    raw = response.headers.get("Content-Encoding", "").strip().lower()
-    if raw in ("gzip", "x-gzip"):
+def _flush_zlib(dec: Any, body: bytearray, max_bytes: int, request: httpx.Request) -> None:
+    flushed = dec.flush(max(1, max_bytes - len(body) + 1))
+    body += flushed
+    if len(body) > max_bytes:
+        raise ResponseTooLargeError(f"response exceeds {max_bytes} bytes", request=request)
+    if not dec.eof:
+        raise httpx.DecodingError("incomplete compressed response", request=request)
+
+
+def _parse_zlib_encoding(response: httpx.Response) -> tuple[int, bool] | None:
+    """Return ``(wbits, allow_raw_deflate)`` for single gzip/deflate, None for identity, or fail."""
+    tokens = [
+        tok.strip().lower()
+        for header in response.headers.get_list("content-encoding")
+        for tok in header.split(",")
+        if tok.strip() and tok.strip().lower() != "identity"
+    ]
+    if not tokens:
+        return None
+    if len(tokens) > 1:
+        raise httpx.DecodingError(
+            f"unsupported stacked Content-Encoding: {', '.join(tokens)}",
+            request=response.request,
+        )
+    enc = tokens[0]
+    if enc in ("gzip", "x-gzip"):
         return (zlib.MAX_WBITS | 16, False)
-    if raw == "deflate":
+    if enc == "deflate":
         return (zlib.MAX_WBITS, True)
-    return None
+    raise httpx.DecodingError(f"unsupported Content-Encoding: {enc!r}", request=response.request)
 
 
 def default_user_agents() -> list[str]:
@@ -416,6 +442,7 @@ class HttpClient:
             "User-Agent": self._pick_ua(),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
         }
         if extra:
             headers.update(extra)
@@ -458,14 +485,14 @@ class HttpClient:
             raise ResponseTooLargeError(
                 f"response declares {declared} bytes", request=response.request
             )
-        zlib_spec = _single_zlib_encoding(response)
+        zlib_spec = _parse_zlib_encoding(response)
         if zlib_spec is not None:
             wbits, allow_raw = zlib_spec
             return await _read_zlib_capped(
                 response, self._max_bytes, wbits=wbits, allow_raw_deflate=allow_raw
             )
         body = bytearray()
-        async for chunk in response.aiter_bytes():
+        async for chunk in response.aiter_raw():
             body += chunk
             if len(body) > self._max_bytes:
                 raise ResponseTooLargeError(

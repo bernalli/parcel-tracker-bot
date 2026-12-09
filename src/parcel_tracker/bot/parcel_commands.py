@@ -104,12 +104,18 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     name = clip_field("name", " ".join(args[1:]))
 
+    repo = context.bot_data["parcel_repo"]
     limit = await _active_limit_reached(context, user.id)
     if limit is not None:
+        existing = await repo.get_for_user(tracking_number, user_id=user.id)
+        if existing is not None and existing.is_active:
+            await update.message.reply_text(
+                messages.parcel_duplicate(tracking_number), parse_mode="HTML"
+            )
+            return
         await update.message.reply_text(messages.max_active_reached(limit), parse_mode="HTML")
         return
 
-    repo = context.bot_data["parcel_repo"]
     parcel = Parcel(
         tracking_number=tracking_number,
         user_id=user.id,
@@ -243,7 +249,10 @@ async def cmd_rename(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await reply_to.reply_text(messages.rename_usage(), parse_mode="HTML")
         return
     tracking_number = _code_arg(args[0])
-    new_name = " ".join(args[1:]).strip()[:_NAME_MAX_LEN]
+    new_name = clip_field("name", " ".join(args[1:]))
+    if not new_name:
+        await reply_to.reply_text(messages.rename_usage(), parse_mode="HTML")
+        return
     repo = context.bot_data["parcel_repo"]
     ok = await repo.rename(tracking_number, user_id=user.id, name=new_name)
     if not ok:
@@ -312,7 +321,10 @@ async def _consume_pending_name(
     if is_known_code_format(code, context.bot_data.get("detector")):
         return False
     repo = context.bot_data["parcel_repo"]
-    name = text.strip()[:_NAME_MAX_LEN]
+    name = clip_field("name", text)
+    if not name:
+        await reply_to.reply_text(messages.ask_parcel_name(), parse_mode="HTML")
+        return True
     ok = await repo.rename(pending["tn"], user_id=user_id, name=name)
     msg = (
         messages.parcel_renamed(pending["tn"], name)
@@ -366,7 +378,12 @@ async def _consume_pending(update: Update, context: ContextTypes.DEFAULT_TYPE, t
         code, _rest = extract_code_and_name(text, detector)
         if is_known_code_format(code, detector):
             return False  # a pasted code is a new parcel, not the new name
-        name = text.strip()[:_NAME_MAX_LEN]
+        name = clip_field("name", text)
+        if not name:
+            await reply_to.reply_text(
+                messages.prompt_rename_value(pending["tn"]), parse_mode="HTML"
+            )
+            return True
         repo = context.bot_data["parcel_repo"]
         ok = await repo.rename(pending["tn"], user_id=user.id, name=name)
         msg = (
@@ -446,15 +463,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(messages.to_add_use(_echo(first_word)), parse_mode="HTML")
         return
     candidate, name = picked
-
+    repo = context.bot_data["parcel_repo"]
     limit = await _active_limit_reached(context, update.effective_user.id)
     if limit is not None:
+        existing = await repo.get_for_user(candidate, user_id=update.effective_user.id)
+        if existing is not None and existing.is_active:
+            await update.message.reply_text(messages.parcel_duplicate(candidate), parse_mode="HTML")
+            return
         await update.message.reply_text(messages.max_active_reached(limit), parse_mode="HTML")
         return
 
     name = clip_field("name", name)
     tn = candidate
-    repo = context.bot_data["parcel_repo"]
     created = await repo.create(
         Parcel(
             tracking_number=tn,

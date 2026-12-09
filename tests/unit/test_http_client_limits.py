@@ -96,3 +96,36 @@ async def test_slow_drip_response_hits_total_timeout() -> None:
         with pytest.raises(httpx.ReadTimeout):
             await client.get("https://example.test/slow")
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stacked_gzip_bomb_and_truncated_gzip_raise_decoding_error() -> None:
+    stacked = gzip.compress(gzip.compress(b"A" * 4096))
+    truncated = gzip.compress(b"hello world")[:-4]
+    client = HttpClient(timeout=5.0, max_response_bytes=1024, retry_profile=None)
+    async with respx.mock(base_url="https://example.test") as mock:
+        mock.get("/stacked").respond(
+            200,
+            content=stacked,
+            headers={"Content-Encoding": "gzip, gzip"},
+        )
+        mock.get("/trunc").respond(
+            200,
+            content=truncated,
+            headers={"Content-Encoding": "gzip"},
+        )
+        with pytest.raises(httpx.DecodingError):
+            await client.get("https://example.test/stacked")
+        with pytest.raises(httpx.DecodingError):
+            await client.get("https://example.test/trunc")
+    await client.close()
+
+
+def test_nat64_and_transition_ipv6_addresses_are_blocked() -> None:
+    import ipaddress
+
+    from parcel_tracker.core.http_client import _is_public_ip
+
+    assert not _is_public_ip(ipaddress.ip_address("64:ff9b::a9fe:a9fe"))
+    assert not _is_public_ip(ipaddress.ip_address("2002:7f00:1::"))
+    assert not _is_public_ip(ipaddress.ip_address("2001::1"))

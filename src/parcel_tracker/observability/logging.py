@@ -65,11 +65,21 @@ def _redact_text(text: str, *, full: bool) -> str:
     return _TRACKING_LIKE.sub(lambda m: _hash_with_flag(m.group(0), full=full), text)
 
 
+_HASHED_EVENT_KEYS = frozenset({"tracking_id", "tracking_number"})
+
+
 def _redact_value(value: Any, *, full: bool) -> Any:
     if isinstance(value, str):
         return _redact_text(value, full=full)
     if isinstance(value, dict):
-        return {k: _redact_value(v, full=full) for k, v in value.items()}
+        return {
+            k: (
+                _hash_with_flag(v, full=full)
+                if k in _HASHED_EVENT_KEYS and isinstance(v, str)
+                else _redact_value(v, full=full)
+            )
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_redact_value(v, full=full) for v in value]
     if isinstance(value, tuple):

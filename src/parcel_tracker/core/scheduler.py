@@ -802,8 +802,8 @@ async def _maybe_render_map(
     waypoints = build_route_waypoints(history, geocoder)
     if not waypoints:
         return None
-    desc = new_events[-1].description if new_events else None
-    carrier = new_events[-1].carrier if new_events else None
+    desc = new_events[-1].description if new_events else history[0].description
+    carrier = new_events[-1].carrier if new_events else history[0].carrier
     mode = infer_transport_mode(carrier, desc)
     try:
         return await asyncio.to_thread(map_renderer.render_route, waypoints, mode=mode)
@@ -900,6 +900,21 @@ async def _record_failure_and_gauge(
         QUARANTINE_ACTIVE.labels(tracker=tracker_name).set(1)
 
 
+async def _record_backend_outcome(
+    health: HealthManager, tracker_name: str, backend: str, tracking_number: str, *, success: bool
+) -> None:
+    if success:
+        await health.record_success(tracker_name, tracking_number)
+        if backend != tracker_name:
+            await health.record_success(backend, tracking_number)
+            if not await health.is_tracker_quarantined(backend):
+                QUARANTINE_ACTIVE.labels(tracker=backend).set(0)
+        return
+    await _record_failure_and_gauge(health, tracker_name, tracking_number)
+    if backend != tracker_name:
+        await _record_failure_and_gauge(health, backend, tracking_number)
+
+
 async def _fetch_first(
     matches: list[AbstractTracker],
     tracking_number: str,
@@ -934,7 +949,9 @@ async def _fetch_first(
         except Exception as exc:  # noqa: BLE001 (instrumentation)
             logger.warning("Tracker %s failed for %s: %s", tracker.name, tracking_number, exc)
             CHECK_TOTAL.labels(tracker=tracker.name, outcome="failure").inc()
-            await _record_failure_and_gauge(health, tracker.name, tracking_number)
+            await _record_backend_outcome(
+                health, tracker.name, backend, tracking_number, success=False
+            )
             continue
 
         if not result.found:
@@ -946,13 +963,15 @@ async def _fetch_first(
                 await health.record_not_found(tracker.name, tracking_number)
                 continue
             CHECK_TOTAL.labels(tracker=tracker.name, outcome="failure").inc()
-            await _record_failure_and_gauge(health, tracker.name, tracking_number)
+            await _record_backend_outcome(
+                health, tracker.name, backend, tracking_number, success=False
+            )
             if result.error_kind is FetchError.TRANSIENT:
                 break
             continue
 
         CHECK_TOTAL.labels(tracker=tracker.name, outcome="success").inc()
-        await health.record_success(tracker.name, tracking_number)
+        await _record_backend_outcome(health, tracker.name, backend, tracking_number, success=True)
         final_result = result
         break
     return final_result, attempted

@@ -12,6 +12,7 @@ from telegram.ext import ContextTypes
 
 from parcel_tracker.bot.roles import is_admin
 from parcel_tracker.i18n import _
+from parcel_tracker.observability.metrics import QUARANTINE_ACTIVE
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +159,7 @@ async def cmd_health_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     health_repo = context.bot_data["health_repo"]
     await health_repo.reset_tracker(name)
+    QUARANTINE_ACTIVE.labels(tracker=name).set(0)
     await update.message.reply_text(
         _(
             "✅ Reset done for tracker '<code>{name}</code>'.\nCleared counters and quarantine."

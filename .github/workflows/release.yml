@@ -47,3 +47,4 @@ jobs:
           body_path: CHANGELOG_RELEASE.md
           draft: false
           prerelease: ${{ contains(inputs.tag, '-rc.') }}
+          make_latest: ${{ contains(inputs.tag, '-rc.') && 'false' || 'true' }}

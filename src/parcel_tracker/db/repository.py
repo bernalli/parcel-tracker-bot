@@ -11,6 +11,10 @@ from parcel_tracker.db.migrations import get_connection
 from parcel_tracker.db.models import Parcel, ShipmentStatus, TrackingEvent
 
 
+class ActiveLimitError(Exception):
+    """Raised when a user reaches their maximum active-parcel quota."""
+
+
 def _owner_params(user_id: int | None) -> tuple[int | None, int | None]:
     """Bind params for the static ``AND (user_id = ? OR ? IS NULL)`` owner filter.
 
@@ -163,82 +167,108 @@ class UserRepository:
             await conn.commit()
 
 
+async def _check_active_quota(conn: aiosqlite.Connection, parcel: Parcel, max_active: int) -> bool:
+    """Return True if already active duplicate; raise ActiveLimitError when quota reached."""
+    cur = await conn.execute(
+        "SELECT is_active FROM parcels WHERE user_id = ? AND tracking_number = ?",
+        (parcel.user_id, parcel.tracking_number),
+    )
+    existing = await cur.fetchone()
+    if existing is not None and int(existing["is_active"]) == 1:
+        return True
+    cnt_cur = await conn.execute(
+        "SELECT COUNT(*) FROM parcels WHERE user_id = ? AND is_active = 1",
+        (parcel.user_id,),
+    )
+    cnt_row = await cnt_cur.fetchone()
+    if cnt_row is not None and int(cnt_row[0]) >= max_active:
+        raise ActiveLimitError
+    return False
+
+
 class ParcelRepository:
     """CRUD for the parcels and tracking_history tables."""
 
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
 
-    async def create(self, parcel: Parcel) -> Parcel | None:
+    async def create(self, parcel: Parcel, *, max_active: int = 0) -> Parcel | None:
         """Insert a parcel and return it as stored (with its id).
 
         Returns None if the user already tracks this code. A removed or archived
         row for the same code is reactivated instead, keeping its history; the
         seller fields given here replace the stored ones only where they are set.
+        When ``max_active > 0``, refuses new activations above the active limit
+        atomically under ``BEGIN IMMEDIATE`` by raising ``ActiveLimitError``.
         """
-        async with get_connection(self._db_path) as conn:
+        async with get_connection(self._db_path, isolation_level=None) as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             try:
-                await conn.execute(
-                    """
-                    INSERT INTO parcels (
-                        tracking_number, name, carrier_code, carrier_name,
-                        all_carriers, status, user_id, is_active,
-                        order_ref, recipient, destination, notes, tags, last_change_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                    """,
-                    (
-                        parcel.tracking_number,
-                        parcel.name,
-                        parcel.carrier_code,
-                        parcel.carrier_name,
-                        json.dumps(parcel.all_carriers),
-                        parcel.status.value,
-                        parcel.user_id,
-                        int(parcel.is_active),
-                        parcel.order_ref,
-                        parcel.recipient,
-                        parcel.destination,
-                        parcel.notes,
-                        _dump_tags(parcel.tags),
-                    ),
-                )
-                await conn.commit()
-            except aiosqlite.IntegrityError:
-                # A removed/archived row for the same code blocks the insert:
-                # re-adding it reactivates that row instead of reporting a duplicate.
-                cursor = await conn.execute(
-                    "UPDATE parcels SET is_active = 1, name = COALESCE(?, name), "
-                    "order_ref = COALESCE(?, order_ref), recipient = COALESCE(?, recipient), "
-                    "destination = COALESCE(?, destination), notes = COALESCE(?, notes), "
-                    "tags = COALESCE(?, tags), "
-                    "delivered_at = NULL, delivery_disputed = 0, stall_alerted_at = NULL, "
-                    # A terminal status has a zero polling interval: keeping it would
-                    # mean the re-added parcel is never fetched again.
-                    "status = CASE WHEN status IN ('Delivered', 'Expired') "
-                    "THEN 'NotFound' ELSE status END, "
-                    "last_event = CASE WHEN status IN ('Delivered', 'Expired') "
-                    "THEN NULL ELSE last_event END, "
-                    "last_event_time = CASE WHEN status IN ('Delivered', 'Expired') "
-                    "THEN NULL ELSE last_event_time END, "
-                    "last_location = CASE WHEN status IN ('Delivered', 'Expired') "
-                    "THEN NULL ELSE last_location END, "
-                    "last_check_at = NULL, "
-                    "last_change_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
-                    "WHERE user_id = ? AND tracking_number = ? AND is_active = 0",
-                    (
-                        parcel.name,
-                        parcel.order_ref,
-                        parcel.recipient,
-                        parcel.destination,
-                        parcel.notes,
-                        _dump_tags(parcel.tags) if parcel.tags else None,
-                        parcel.user_id,
-                        parcel.tracking_number,
-                    ),
-                )
-                await conn.commit()
-                if not cursor.rowcount:
+                if max_active > 0 and await _check_active_quota(conn, parcel, max_active):
+                    await conn.execute("ROLLBACK")
                     return None
+                try:
+                    await conn.execute(
+                        """
+                        INSERT INTO parcels (
+                            tracking_number, name, carrier_code, carrier_name,
+                            all_carriers, status, user_id, is_active,
+                            order_ref, recipient, destination, notes, tags, last_change_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        """,
+                        (
+                            parcel.tracking_number,
+                            parcel.name,
+                            parcel.carrier_code,
+                            parcel.carrier_name,
+                            json.dumps(parcel.all_carriers),
+                            parcel.status.value,
+                            parcel.user_id,
+                            int(parcel.is_active),
+                            parcel.order_ref,
+                            parcel.recipient,
+                            parcel.destination,
+                            parcel.notes,
+                            _dump_tags(parcel.tags),
+                        ),
+                    )
+                    await conn.execute("COMMIT")
+                except aiosqlite.IntegrityError:
+                    cursor = await conn.execute(
+                        "UPDATE parcels SET is_active = 1, name = COALESCE(?, name), "
+                        "order_ref = COALESCE(?, order_ref), recipient = COALESCE(?, recipient), "
+                        "destination = COALESCE(?, destination), notes = COALESCE(?, notes), "
+                        "tags = COALESCE(?, tags), "
+                        "delivered_at = NULL, delivery_disputed = 0, stall_alerted_at = NULL, "
+                        "status = CASE WHEN status IN ('Delivered', 'Expired') "
+                        "THEN 'NotFound' ELSE status END, "
+                        "last_event = CASE WHEN status IN ('Delivered', 'Expired') "
+                        "THEN NULL ELSE last_event END, "
+                        "last_event_time = CASE WHEN status IN ('Delivered', 'Expired') "
+                        "THEN NULL ELSE last_event_time END, "
+                        "last_location = CASE WHEN status IN ('Delivered', 'Expired') "
+                        "THEN NULL ELSE last_location END, "
+                        "last_check_at = NULL, "
+                        "last_change_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE user_id = ? AND tracking_number = ? AND is_active = 0",
+                        (
+                            parcel.name,
+                            parcel.order_ref,
+                            parcel.recipient,
+                            parcel.destination,
+                            parcel.notes,
+                            _dump_tags(parcel.tags) if parcel.tags else None,
+                            parcel.user_id,
+                            parcel.tracking_number,
+                        ),
+                    )
+                    await conn.execute("COMMIT")
+                    if not cursor.rowcount:
+                        return None
+            except BaseException:
+                if conn.in_transaction:
+                    await conn.execute("ROLLBACK")
+                raise
         return await self.get_for_user(parcel.tracking_number, user_id=parcel.user_id) or parcel
 
     async def get_by_tracking_number(self, tracking_number: str) -> Parcel | None:
@@ -575,6 +605,11 @@ class ParcelRepository:
             await conn.execute(
                 "DELETE FROM tracker_health WHERE tracking_id != '' "
                 "AND tracking_id NOT IN (SELECT tracking_number FROM parcels WHERE is_active = 1)"
+            )
+            await conn.execute(
+                "DELETE FROM tracking_history WHERE NOT EXISTS ("
+                "  SELECT 1 FROM parcels p WHERE p.tracking_number = tracking_history.tracking_number"
+                ")"
             )
             await conn.commit()
             return int(cursor.rowcount or 0)

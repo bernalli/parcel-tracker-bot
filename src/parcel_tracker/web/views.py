@@ -25,6 +25,7 @@ from parcel_tracker.core.shipments import (
     clip_field,
     extract_code_and_name,
     is_stalled,
+    looks_like_tracking,
     needs_attention,
     new_share_token,
     share_token_for,
@@ -343,6 +344,9 @@ async def _create_bulk(request: web.Request, uid: int, text: str) -> web.StreamR
         if not line:
             continue
         code, name = extract_code_and_name(line, detector)
+        if not looks_like_tracking(code, detector):
+            counts[AddOutcome.INVALID] += 1
+            continue
         outcome, _parcel = await add_shipment(
             _repo(request),
             user_id=uid,
@@ -503,20 +507,33 @@ async def _compute_map_entry(request: web.Request, parcel: Parcel) -> tuple[byte
     geocoder, renderer = bd.get("geocoder"), bd.get("map_renderer")
     if geocoder is None or renderer is None:
         return None, math.inf
-    history = await _repo(request).get_history(
-        parcel.tracking_number, limit=50, user_id=parcel.user_id
-    )
-    waypoints = build_route_waypoints(history, geocoder)
-    if not waypoints:
-        return None, math.inf
-    mode = infer_transport_mode(parcel.carrier_name, parcel.last_event)
     try:
+        history = await _repo(request).get_history(
+            parcel.tracking_number, limit=50, user_id=parcel.user_id
+        )
+        waypoints = build_route_waypoints(history, geocoder)
+        if not waypoints:
+            return None, math.inf
+        mode = infer_transport_mode(parcel.carrier_name, parcel.last_event)
         async with request.app[MAP_SEMAPHORE]:
             png = await asyncio.to_thread(renderer.render_route, waypoints, mode=mode)
     except Exception:  # noqa: BLE001 — a map is decoration; never fail the page
         logger.warning("web map render failed", exc_info=True)
         return None, time.monotonic() + _MAP_FAIL_TTL_S
     return png, math.inf
+
+
+async def _finish_map_entry(
+    request: web.Request, key: tuple[int, str, str], parcel: Parcel
+) -> bytes | None:
+    cache: OrderedDict[tuple[int, str, str], tuple[bytes | None, float]] = request.app[MAP_CACHE]
+    inflight: dict[tuple[int, str, str], asyncio.Future[bytes | None]] = request.app[MAP_INFLIGHT]
+    try:
+        png, expires_at = await _compute_map_entry(request, parcel)
+        _store_map_cache(cache, key, png, expires_at)
+        return png
+    finally:
+        inflight.pop(key, None)
 
 
 async def render_map(request: web.Request, parcel: Parcel) -> bytes | None:
@@ -532,21 +549,10 @@ async def render_map(request: web.Request, parcel: Parcel) -> bytes | None:
         return cached[0]
     inflight: dict[tuple[int, str, str], asyncio.Future[bytes | None]] = request.app[MAP_INFLIGHT]
     existing = inflight.get(key)
-    if existing is not None:
-        return await asyncio.shield(existing)
-    fut: asyncio.Future[bytes | None] = asyncio.get_running_loop().create_future()
-    inflight[key] = fut
-    try:
-        png, expires_at = await _compute_map_entry(request, parcel)
-        _store_map_cache(cache, key, png, expires_at)
-        fut.set_result(png)
-        return png
-    except BaseException as exc:
-        if not fut.done():
-            fut.set_exception(exc)
-        raise
-    finally:
-        inflight.pop(key, None)
+    if existing is None:
+        existing = asyncio.create_task(_finish_map_entry(request, key, parcel))
+        inflight[key] = existing
+    return await asyncio.shield(existing)
 
 
 # --- import ----------------------------------------------------------------------
@@ -559,7 +565,13 @@ async def import_page(request: web.Request) -> web.StreamResponse:
 async def import_submit(request: web.Request) -> web.StreamResponse:
     form = await read_post(request)
     upload = form.get("file")
-    data = upload.file.read() if isinstance(upload, web.FileField) else b""
+    if isinstance(upload, web.FileField):
+        try:
+            data = upload.file.read()
+        finally:
+            upload.file.close()
+    else:
+        data = b""
     if not data:
         return await page(request, "import.html", {"report": None, "error": "empty"}, status=400)
     try:

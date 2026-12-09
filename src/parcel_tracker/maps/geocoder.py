@@ -227,6 +227,8 @@ class Geocoder:
         province_or_country = country is not None and len(last) == 2 and last in _IT_PROVINCES  # noqa: PLR2004
         if country == "us" and len(candidates) >= 2 and _norm(candidates[-1]) in _US_STATES:  # noqa: PLR2004
             candidates = candidates[:-1]  # "CITY, ST, US": the state is not a city
+        elif country == "it" and len(candidates) >= 2 and _norm(candidates[-1]) in _IT_PROVINCES:  # noqa: PLR2004
+            candidates = candidates[:-1]  # "CITY, PR, IT": the province is not a city
         for seg in candidates:
             for variant in self._clean_variants(seg):
                 hit = self._lookup(
@@ -251,6 +253,6 @@ class Geocoder:
                 entry = us
         if also_it:
             it = self._by_city_country.get((variant, "it"))
-            if it is not None and (entry is None or it[2] < entry[2]):
+            if entry is None and it is not None:
                 entry = it
         return (entry[0], entry[1]) if entry else None

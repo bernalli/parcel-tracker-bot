@@ -117,7 +117,14 @@ async def handle_csv_document(update: Update, context: ContextTypes.DEFAULT_TYPE
         await message.reply_text(messages.import_too_large(), parse_mode="HTML")
         return
     telegram_file = await document.get_file()
+    remote_size = getattr(telegram_file, "file_size", None)
+    if remote_size is not None and remote_size > MAX_IMPORT_BYTES:
+        await message.reply_text(messages.import_too_large(), parse_mode="HTML")
+        return
     data = bytes(await telegram_file.download_as_bytearray())
+    if len(data) > MAX_IMPORT_BYTES:
+        await message.reply_text(messages.import_too_large(), parse_mode="HTML")
+        return
     config = context.bot_data.get("config")
     try:
         report = await import_csv(
@@ -126,8 +133,13 @@ async def handle_csv_document(update: Update, context: ContextTypes.DEFAULT_TYPE
             data=data,
             max_active=int(getattr(config, "max_active_shipments", 0) or 0),
         )
-    except CsvImportError:
-        await message.reply_text(messages.import_unreadable(), parse_mode="HTML")
+    except CsvImportError as exc:
+        msg = (
+            messages.import_too_large()
+            if "large" in str(exc).lower()
+            else messages.import_unreadable()
+        )
+        await message.reply_text(msg, parse_mode="HTML")
         return
     await message.reply_text(
         messages.import_report(
@@ -151,6 +163,8 @@ async def share_parcel(
     user = update.effective_user
     message = update.effective_message
     if user is None or message is None:
+        return
+    if not await _in_private_chat(update):
         return
     config = _web_config(context)
     if config is None:

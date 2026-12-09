@@ -181,3 +181,25 @@ async def test_non_ascii_csrf_value_is_a_403_not_a_crash(env) -> None:
     await login(env)
     resp = await env.client.post("/settings", data={"csrf": "é", "shop_name": "Evil"})
     assert resp.status == 403
+
+
+async def test_concurrent_login_pages_preserve_csrf_cookie(env) -> None:
+    token = await env.bot_data["web_repo"].create_login_token(OWNER)
+    p1 = await env.client.get(f"/login?t={token}")
+    csrf1 = re.search(r'name="csrf" value="([^"]+)"', await p1.text())
+    assert csrf1 is not None
+    # Opening /login again with the cookie jar intact must not invalidate csrf1
+    p2 = await env.client.get("/login")
+    assert p2.status == 200
+    resp = await env.client.post(
+        "/login", data={"t": token, "csrf": csrf1.group(1)}, allow_redirects=False
+    )
+    assert resp.status == 303
+
+
+async def test_ngettext_literal_percent_in_translation_does_not_crash() -> None:
+    from parcel_tracker.web.render import build_environment
+
+    env = build_environment()
+    tmpl = env.from_string('{{ ngettext("%(num)d%% ok", "%(num)d%% ok", n) }}')
+    assert tmpl.render(n=2) == "2% ok"

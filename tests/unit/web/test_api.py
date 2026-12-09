@@ -151,3 +151,14 @@ async def test_patch_concurrent_delete_returns_404_not_500(env, monkeypatch) -> 
     )
     assert resp.status == 404
     assert (await resp.json()) == {"error": "shipment not found"}
+
+
+async def test_deeply_nested_json_returns_400_not_500(env) -> None:
+    h = await _headers(env)
+    deep = "[" * 1500 + "1" + "]" * 1500
+    resp = await env.client.post(
+        "/api/v1/shipments",
+        data=deep.encode("utf-8"),
+        headers={**h, "Content-Type": "application/json"},
+    )
+    assert resp.status == 400

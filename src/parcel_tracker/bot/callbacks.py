@@ -428,19 +428,18 @@ async def _refresh_parcel(
     user = update.effective_user
     if query is None or user is None:
         return
+    repo = context.bot_data["parcel_repo"]
+    parcel = await repo.get_for_user(tracking_number, user_id=user.id)
+    if parcel is None:
+        await _edit(query, messages.parcel_not_found(tracking_number), _back_only_keyboard())
+        return
     key = (user.id, tracking_number)
     if key in _REFRESH_IN_FLIGHT:
         return  # the message already shows "checking…"
     from parcel_tracker.bot import throttle  # noqa: PLC0415
 
-    wait = throttle.REFRESH.wait_seconds(key)
+    wait = throttle.REFRESH.wait_seconds(user.id)
     if wait:
-        parcel = await context.bot_data["parcel_repo"].get_for_user(
-            tracking_number, user_id=user.id
-        )
-        if parcel is None:
-            await _edit(query, messages.parcel_not_found(tracking_number), _back_only_keyboard())
-            return
         await _edit(
             query,
             messages.try_again_in(wait) + "\n\n" + messages.parcel_detail_card(parcel),
@@ -455,7 +454,6 @@ async def _refresh_parcel(
         )
     finally:
         _REFRESH_IN_FLIGHT.discard(key)
-    repo = context.bot_data["parcel_repo"]
     parcel = await repo.get_for_user(tracking_number, user_id=user.id)
     if outcome is None or parcel is None:
         await _edit(query, messages.parcel_not_found(tracking_number), _back_only_keyboard())

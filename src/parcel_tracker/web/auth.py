@@ -206,22 +206,24 @@ async def login_page(request: web.Request) -> web.StreamResponse:
     from parcel_tracker.web.views import page  # noqa: PLC0415
 
     token = request.query.get("t", "")
-    login_csrf = secrets.token_urlsafe(24)
+    existing_csrf = request.cookies.get(LOGIN_CSRF_COOKIE) or ""
+    login_csrf = existing_csrf if len(existing_csrf) >= 16 else secrets.token_urlsafe(24)  # noqa: PLR2004
     response = await page(
         request,
         "login.html",
         {"token": token, "error": None, "login_csrf": login_csrf},
         public=True,
     )
-    response.set_cookie(
-        LOGIN_CSRF_COOKIE,
-        login_csrf,
-        max_age=900,
-        httponly=True,
-        samesite="Lax",
-        secure=_cookie_secure(request),
-        path="/login",
-    )
+    if login_csrf != existing_csrf:
+        response.set_cookie(
+            LOGIN_CSRF_COOKIE,
+            login_csrf,
+            max_age=900,
+            httponly=True,
+            samesite="Lax",
+            secure=_cookie_secure(request),
+            path="/login",
+        )
     return response
 
 

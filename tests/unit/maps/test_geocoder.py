@@ -53,3 +53,21 @@ def test_geocode_supports_italian_province_code(tmp_path: Path) -> None:
     tsv.write_text("Rome\tRome\tRoma\t41.9\t12.5\tIT\n", encoding="utf-8")
     geo = Geocoder(dataset_path=tsv)
     assert geo.geocode("Roma, RM") == (41.9, 12.5)
+
+
+def test_geocode_us_state_overlap_prefers_us_city_and_keeps_italy_fallback(tmp_path: Path) -> None:
+    tsv = tmp_path / "cities.tsv"
+    tsv.write_text(
+        "\n".join(
+            [
+                "Venice\tVenice\tVenezia\t45.43\t12.33\tIT",
+                "Cagliari\tCagliari\t\t39.23\t9.12\tIT",
+                "Venice\tVenice\t\t33.99\t-118.46\tUS",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    geo = Geocoder(dataset_path=tsv)
+    assert geo.geocode("Venice, CA") == (33.99, -118.46)
+    assert geo.geocode("Cagliari, CA") == (39.23, 9.12)
+    assert geo.geocode("Venice, VE, IT") == (45.43, 12.33)

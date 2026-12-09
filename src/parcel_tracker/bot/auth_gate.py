@@ -12,9 +12,12 @@ ID to authorise.
 from __future__ import annotations
 
 import logging
+import time
+from collections import OrderedDict
 from typing import Any
 
 from telegram import Update
+from telegram.constants import ChatType
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
 from parcel_tracker.bot import messages
@@ -26,6 +29,21 @@ logger = logging.getLogger(__name__)
 AUTH_GATE_GROUP = -2
 
 _PUBLIC_COMMANDS = frozenset({"whoami"})
+_UNAUTH_COOLDOWN_S = 60.0
+_UNAUTH_CACHE_MAX = 512
+_UNAUTH_REPLIED: OrderedDict[int, float] = OrderedDict()
+
+
+def _should_reply_unauth(user_id: int) -> bool:
+    now = time.monotonic()
+    prev = _UNAUTH_REPLIED.get(user_id)
+    if prev is not None and now - prev < _UNAUTH_COOLDOWN_S:
+        return False
+    _UNAUTH_REPLIED[user_id] = now
+    _UNAUTH_REPLIED.move_to_end(user_id)
+    while len(_UNAUTH_REPLIED) > _UNAUTH_CACHE_MAX:
+        _UNAUTH_REPLIED.popitem(last=False)
+    return True
 
 
 async def is_authorized(context: Any, user_id: int) -> bool:
@@ -64,9 +82,14 @@ async def authorization_gate(update: object, context: ContextTypes.DEFAULT_TYPE)
 
     if user is not None:
         logger.info("Rejected update from unauthorised user %s", user.id)
-        with using(None):
-            if update.callback_query is not None:
+        if update.callback_query is not None:
+            with using(None):
                 await update.callback_query.answer(messages.unauthorized(), show_alert=True)
-            elif update.message is not None:
-                await update.message.reply_text(messages.unauthorized(), parse_mode="HTML")
+        elif update.message is not None:
+            chat = getattr(update.message, "chat", None)
+            chat_type = getattr(chat, "type", None)
+            is_group = isinstance(chat_type, str) and chat_type != ChatType.PRIVATE
+            if not is_group and _should_reply_unauth(user.id):
+                with using(None):
+                    await update.message.reply_text(messages.unauthorized(), parse_mode="HTML")
     raise ApplicationHandlerStop

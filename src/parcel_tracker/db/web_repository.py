@@ -103,17 +103,24 @@ class WebRepository:
     ) -> WebSession | None:
         now = now or datetime.now(UTC)
         now_ts = sql_ts(now)
+        sid_hash = digest(session_id)
         async with get_connection(self._db_path) as conn:
             cursor = await conn.execute(
-                "UPDATE web_sessions SET last_seen_at = ? "
-                "WHERE session_hash = ? AND expires_at >= ? "
-                "RETURNING user_id, csrf_token, expires_at",
-                (now_ts, digest(session_id), now_ts),
+                "SELECT user_id, csrf_token, expires_at, last_seen_at FROM web_sessions "
+                "WHERE session_hash = ? AND expires_at >= ?",
+                (sid_hash, now_ts),
             )
             row = await cursor.fetchone()
-            await conn.commit()
-        if row is None:
-            return None
+            if row is None:
+                return None
+            last_seen = str(row["last_seen_at"]) if row["last_seen_at"] else None
+            stale_before = sql_ts(now - timedelta(minutes=5))
+            if last_seen is None or last_seen < stale_before:
+                await conn.execute(
+                    "UPDATE web_sessions SET last_seen_at = ? WHERE session_hash = ?",
+                    (now_ts, sid_hash),
+                )
+                await conn.commit()
         expires = datetime.strptime(str(row["expires_at"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
         return WebSession(
             user_id=int(row["user_id"]), csrf_token=str(row["csrf_token"]), expires_at=expires
@@ -179,11 +186,22 @@ class WebRepository:
         if not token.startswith(API_TOKEN_PREFIX):
             return None
         now = now or datetime.now(UTC)
+        now_ts = sql_ts(now)
+        tok_hash = digest(token)
         async with get_connection(self._db_path) as conn:
             cursor = await conn.execute(
-                "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ? RETURNING user_id",
-                (sql_ts(now), digest(token)),
+                "SELECT user_id, last_used_at FROM api_tokens WHERE token_hash = ?",
+                (tok_hash,),
             )
             row = await cursor.fetchone()
-            await conn.commit()
-        return int(row["user_id"]) if row else None
+            if row is None:
+                return None
+            last_used = str(row["last_used_at"]) if row["last_used_at"] else None
+            stale_before = sql_ts(now - timedelta(minutes=5))
+            if last_used is None or last_used < stale_before:
+                await conn.execute(
+                    "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?",
+                    (now_ts, tok_hash),
+                )
+                await conn.commit()
+        return int(row["user_id"])

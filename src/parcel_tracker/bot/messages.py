@@ -498,7 +498,10 @@ def parcel_detail_card(parcel: Parcel) -> str:
     if parcel.last_location:
         lines.append(f"📍 {esc(parcel.last_location)}")
     if parcel.last_event:
-        row = f"🛈 {esc(parcel.last_event)}"
+        ev_text = parcel.last_event
+        if len(ev_text) > 400:  # noqa: PLR2004
+            ev_text = ev_text[:399] + "…"
+        row = f"🛈 {esc(ev_text)}"
         when = fmt_event_time(parcel.last_event_time)
         if when:
             row += f" — <i>{esc(when)}</i>"

@@ -398,9 +398,17 @@ async def add_shipment(
     repo: ShipmentRepo, *, user_id: int, data: ShipmentInput, max_active: int
 ) -> tuple[AddOutcome, Parcel | None]:
     """Validate and store a shipment, enforcing the per-user active cap (0 = no cap)."""
+    from parcel_tracker.db.repository import ActiveLimitError, ParcelRepository  # noqa: PLC0415
+
     parcel = data.to_parcel(user_id)
     if not is_valid_tracking_number(parcel.tracking_number):
         return AddOutcome.INVALID, None
+    if max_active > 0 and isinstance(repo, ParcelRepository):
+        try:
+            created = await repo.create(parcel, max_active=max_active)
+        except ActiveLimitError:
+            return AddOutcome.LIMIT, None
+        return (AddOutcome.DUPLICATE, None) if created is None else (AddOutcome.ADDED, created)
     if max_active > 0 and await repo.count_active_for_user(user_id=user_id) >= max_active:
         # Re-sending a code already tracked is a duplicate, not a cap violation.
         existing = await repo.get_for_user(parcel.tracking_number, user_id=user_id)

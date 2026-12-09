@@ -108,3 +108,55 @@ def test_tree_scan_fails_closed_on_invalid_path_regex() -> None:
         check=False,
     )
     assert proc.returncode == 3
+
+
+def test_tree_scan_pii_stage_and_invalid_pii_terms_fail_closed(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import subprocess
+
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    ver_proc = subprocess.run(  # noqa: S603
+        [bash_bin, "-c", "echo ${BASH_VERSINFO[0]}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if int(ver_proc.stdout.strip() or "0") < 4:  # noqa: PLR2004
+        pytest.skip("tree-scan.sh requires bash >= 4.3 namerefs")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["/usr/bin/git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["/usr/bin/git", "config", "user.email", "test@example.com"], cwd=repo, check=True
+    )
+    subprocess.run(["/usr/bin/git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "notes.txt").write_text(
+        "real: jane@acme-logistics.org fixture: user@example.com\n", encoding="utf-8"
+    )
+    subprocess.run(["/usr/bin/git", "add", "notes.txt"], cwd=repo, check=True)
+    subprocess.run(["/usr/bin/git", "commit", "-m", "init"], cwd=repo, check=True)
+
+    script = Path(__file__).resolve().parents[2] / ".github" / "scripts" / "tree-scan.sh"
+    base_env = os.environ.copy()
+    base_env.update(
+        {
+            "LEAK_WORD_TERMS": "nevermatchword_xyz",
+            "LEAK_PHRASE_TERMS": "nevermatchphrase_xyz",
+            "LEAK_NAME_TERMS": "nevermatchname_xyz",
+            "LEAK_PII_TERMS": r"[a-z]+@[a-z-]+\.[a-z]+",
+            "LEAK_PATH_TERMS": "nevermatchpath_xyz",
+            "LEAK_EXCLUDE_PATHS": "",
+        }
+    )
+    hit = subprocess.run(  # noqa: S603
+        [bash_bin, str(script)], cwd=repo, env=base_env, capture_output=True, text=True
+    )
+    assert hit.returncode == 1
+
+    bad_env = dict(base_env, LEAK_PII_TERMS="[invalid-pii-regex")
+    fail_closed = subprocess.run(  # noqa: S603
+        [bash_bin, str(script)], cwd=repo, env=bad_env, capture_output=True, text=True
+    )
+    assert fail_closed.returncode == 3

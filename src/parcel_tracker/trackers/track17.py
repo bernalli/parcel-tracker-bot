@@ -227,6 +227,8 @@ class Track17Tracker(AbstractTracker):
         )
         last_desc = latest_event_dict.get("description")
         last_time = latest_event_dict.get("time_iso")
+        if status is ShipmentStatus.NOT_FOUND and not events and not last_desc:
+            return TrackingResult(tracking_number=tracking_id, found=False)
         return TrackingResult(
             tracking_number=tracking_id,
             found=True,

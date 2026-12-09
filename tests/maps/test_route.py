@@ -49,3 +49,10 @@ def test_orders_mixed_timezone_iso_timestamps_by_utc() -> None:
         TrackingEvent(time="2026-01-01T11:00:00+02:00", description="a", location="EarlierCity"),
     ]
     assert build_route_waypoints(events, geo) == [(45.46, 9.19), (41.9, 12.5)]
+
+
+def test_parse_event_dt_extreme_timezone_offsets_do_not_overflow() -> None:
+    from parcel_tracker.maps.route import parse_event_dt
+
+    assert parse_event_dt("0001-01-01T00:00:00+14:00") is None
+    assert parse_event_dt("9999-12-31T23:59:59-14:00") is None

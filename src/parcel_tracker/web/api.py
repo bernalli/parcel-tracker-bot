@@ -87,7 +87,7 @@ def _int(raw: str | None, default: int) -> int:
 async def _json_body(request: web.Request) -> dict[str, Any]:
     try:
         body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError, LookupError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, LookupError, RecursionError) as exc:
         raise web.HTTPBadRequest(reason="body must be JSON") from exc
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(reason="body must be a JSON object")

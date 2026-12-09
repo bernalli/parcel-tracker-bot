@@ -43,3 +43,15 @@ async def test_public_page_language_follows_browser(env) -> None:
         "/t/tok-it-000000000000", headers={"Accept-Language": "it-IT,it;q=0.9"}
     )
     assert 'lang="it"' in await resp.text()
+
+
+async def test_public_link_returns_404_when_owner_revoked(env) -> None:
+    await env.bot_data["user_repo"].add_user(user_id=5, added_by=OWNER)
+    from parcel_tracker.db.models import Parcel
+
+    repo = env.bot_data["parcel_repo"]
+    await repo.create(Parcel(tracking_number="REVOKED123", user_id=5))
+    await repo.set_share_token("REVOKED123", user_id=5, token="revoked-tok-123")
+    assert (await env.client.get("/t/revoked-tok-123")).status == 200
+    await env.bot_data["user_repo"].remove_user(5)
+    assert (await env.client.get("/t/revoked-tok-123")).status == 404
