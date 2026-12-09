@@ -221,14 +221,19 @@ async def ask_detail(
     query = update.callback_query
     if query is None or field not in DETAIL_FIELDS:
         return
+    back_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(_("⬅️ Back"), callback_data=f"parcel:details:{tracking_number}")]]
+    )
     chat = getattr(getattr(query, "message", None), "chat", None)
     if chat is not None and getattr(chat, "type", ChatType.PRIVATE) != ChatType.PRIVATE:
-        await messages.safe_edit_text(query, messages.private_chat_only())
+        await messages.safe_edit_text(query, messages.private_chat_only(), reply_markup=back_markup)
         return
     chat_id = getattr(chat, "id", None)
     set_pending(context, "detail", chat_id=chat_id, tn=tracking_number, field=field)
     await messages.safe_edit_text(
-        query, messages.ask_detail_value(_field_label(field), tracking_number)
+        query,
+        messages.ask_detail_value(_field_label(field), tracking_number),
+        reply_markup=back_markup,
     )
 
 

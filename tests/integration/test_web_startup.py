@@ -88,3 +88,15 @@ async def test_port_in_use_does_not_stop_the_bot(tmp_path, monkeypatch) -> None:
         )
         await _start_web(application)  # type: ignore[arg-type]
     assert "web_server" not in application.bot_data
+
+
+async def test_healthz_returns_503_when_database_unreadable(tmp_path) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from parcel_tracker.web.server import create_app
+
+    # Point database_path at an existing directory so sqlite connect/SELECT 1 fails.
+    app = create_app({"config": SimpleNamespace(database_path=str(tmp_path))})
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.get("/healthz")
+        assert resp.status == 503

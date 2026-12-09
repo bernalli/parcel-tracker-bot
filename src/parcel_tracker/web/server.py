@@ -25,7 +25,17 @@ STATIC = Path(__file__).parent / "static"
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 
 
-async def healthz(_request: web.Request) -> web.StreamResponse:
+async def healthz(request: web.Request) -> web.StreamResponse:
+    db_path = getattr(request.app[BOT_DATA].get("config"), "database_path", None)
+    if isinstance(db_path, str) and db_path:
+        from parcel_tracker.db.migrations import get_connection  # noqa: PLC0415
+
+        try:
+            async with get_connection(db_path) as conn:
+                await conn.execute("SELECT 1")
+        except Exception:  # noqa: BLE001 — surface DB unavailability to probes
+            logger.warning("healthz DB check failed", exc_info=True)
+            return web.Response(status=503, text="database unavailable")
     return web.Response(text="ok")
 
 

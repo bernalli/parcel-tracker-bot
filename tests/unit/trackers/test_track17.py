@@ -69,3 +69,43 @@ async def test_gettrackinfo_malformed_shape_or_nonzero_code_is_transient() -> No
 
     assert result.found is False
     assert result.error_kind is FetchError.TRANSIENT
+
+
+@pytest.mark.asyncio
+async def test_cached_registered_code_skips_register_and_recovers_if_rejected(
+    fixtures_dir: Path,
+) -> None:
+    payload = json.loads((fixtures_dir / "track17" / "in_transit.json").read_text())
+    tracker = Track17Tracker(api_key="fake_test_key")
+
+    async with respx.mock(base_url="https://api.17track.net") as mock:
+        reg = mock.post("/track/v2.2/register").respond(200, json={"code": 0})
+        status_route = mock.post("/track/v2.2/gettrackinfo").respond(200, json=payload)
+
+        await tracker.fetch("ABC123456")
+        await tracker.fetch("ABC123456")
+
+    assert reg.call_count == 1
+    assert status_route.call_count == 2
+
+    # If 17track evicted registration and returns -18019902 in data.rejected, fall back once
+    unreg_payload = {
+        "code": 0,
+        "data": {
+            "accepted": [],
+            "rejected": [{"number": "ABC123456", "error": {"code": -18019902}}],
+        },
+    }
+    async with respx.mock(base_url="https://api.17track.net") as mock2:
+        reg2 = mock2.post("/track/v2.2/register").respond(200, json={"code": 0})
+        status2 = mock2.post("/track/v2.2/gettrackinfo").mock(
+            side_effect=[
+                __import__("httpx").Response(200, json=unreg_payload),
+                __import__("httpx").Response(200, json=payload),
+            ]
+        )
+        res = await tracker.fetch("ABC123456")
+
+    assert res.found is True
+    assert reg2.call_count == 1
+    assert status2.call_count == 2

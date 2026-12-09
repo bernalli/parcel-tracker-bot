@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import OrderedDict
 from typing import Any, ClassVar
 
 from parcel_tracker.core.http_client import HttpClient
@@ -81,10 +82,19 @@ class Track17Tracker(AbstractTracker):
 
     REGISTER_URL: ClassVar[str] = "https://api.17track.net/track/v2.2/register"
     STATUS_URL: ClassVar[str] = "https://api.17track.net/track/v2.2/gettrackinfo"
+    _REGISTERED_CACHE_MAX: ClassVar[int] = 5000
+    _UNREGISTERED_CODE: ClassVar[int] = -18019902
 
     def __init__(self, api_key: str, *, http_client: HttpClient | None = None) -> None:
         self._api_key = api_key
         self._http_client = http_client or HttpClient(timeout=30.0)
+        self._registered: OrderedDict[str, None] = OrderedDict()
+
+    def _remember_registered(self, tracking_id: str) -> None:
+        self._registered[tracking_id] = None
+        self._registered.move_to_end(tracking_id)
+        while len(self._registered) > self._REGISTERED_CACHE_MAX:
+            self._registered.popitem(last=False)
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -97,10 +107,21 @@ class Track17Tracker(AbstractTracker):
     async def fetch(self, tracking_id: str) -> TrackingResult:
         normalized = tracking_id.upper().strip()
         try:
-            reg_error = await self._register(normalized)
-            if reg_error is not None:
-                return reg_error
-            return await self._gettrackinfo(normalized)
+            if normalized not in self._registered:
+                reg_error = await self._register(normalized)
+                if reg_error is not None:
+                    return reg_error
+                self._remember_registered(normalized)
+                return await self._gettrackinfo(normalized)
+            result = await self._gettrackinfo(normalized)
+            if result.error == f"17track code {self._UNREGISTERED_CODE}":
+                self._registered.pop(normalized, None)
+                reg_error = await self._register(normalized)
+                if reg_error is not None:
+                    return reg_error
+                self._remember_registered(normalized)
+                return await self._gettrackinfo(normalized)
+            return result
         except Exception as exc:  # noqa: BLE001 (instrumentation: any error → return not-found result)
             logger.exception(
                 "track17 fetch failed for %s",
@@ -161,6 +182,15 @@ class Track17Tracker(AbstractTracker):
                 )
         return events, carrier_name
 
+    @staticmethod
+    def _rejected_error_code(inner: Any) -> int | None:
+        rejected = inner.get("rejected") if isinstance(inner, dict) else None
+        if not isinstance(rejected, list) or not rejected or not isinstance(rejected[0], dict):
+            return None
+        err = rejected[0].get("error")
+        code = err.get("code") if isinstance(err, dict) else None
+        return code if isinstance(code, int) and code != 0 else None
+
     async def _gettrackinfo(self, tracking_id: str) -> TrackingResult:
         payload = [{"number": tracking_id}]
         response = await self._http_client.post(
@@ -203,6 +233,14 @@ class Track17Tracker(AbstractTracker):
                     tracking_number=tracking_id,
                     found=False,
                     error=f"17track code {code}",
+                    error_kind=FetchError.TRANSIENT,
+                )
+            rej_code = self._rejected_error_code(inner)
+            if rej_code is not None:
+                return TrackingResult(
+                    tracking_number=tracking_id,
+                    found=False,
+                    error=f"17track code {rej_code}",
                     error_kind=FetchError.TRANSIENT,
                 )
             return TrackingResult(tracking_number=tracking_id, found=False)

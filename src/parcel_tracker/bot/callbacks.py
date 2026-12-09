@@ -76,8 +76,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _back_keyboard(callback_data: str = "nav:main") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(_("⬅️ Back"), callback_data=callback_data)]])
+
+
 def _back_only_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton(_("⬅️ Back"), callback_data="nav:main")]])
+    return _back_keyboard()
 
 
 def _is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -324,7 +328,7 @@ async def _action_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     set_pending(context, "adduser", chat_id=chat_id)
     if query is not None:
-        await _edit(query, messages.prompt_adduser_value(), _back_only_keyboard())
+        await _edit(query, messages.prompt_adduser_value(), _back_keyboard("action:users"))
 
 
 async def _action_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -338,7 +342,7 @@ async def _action_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     set_pending(context, "revoke", chat_id=chat_id)
     if query is not None:
-        await _edit(query, messages.prompt_revoke_value(), _back_only_keyboard())
+        await _edit(query, messages.prompt_revoke_value(), _back_keyboard("action:users"))
 
 
 async def _action_forgetme_do(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -540,7 +544,11 @@ async def _handle_parcel_rename(
         return
     set_pending(context, "rename", chat_id=chat_id, tn=tracking_number)
     if query is not None:
-        await _edit(query, messages.prompt_rename_value(tracking_number), _back_only_keyboard())
+        await _edit(
+            query,
+            messages.prompt_rename_value(tracking_number),
+            _back_keyboard(f"parcel:open:{tracking_number}"),
+        )
 
 
 async def _handle_parcel(

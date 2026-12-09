@@ -30,6 +30,10 @@ class Track17BackedTracker(AbstractTracker):
     def __init__(self, *, track17: Track17Tracker | None = None) -> None:
         self._track17 = track17
 
+    @property
+    def is_configured(self) -> bool:
+        return self._track17 is not None
+
     async def fetch(self, tracking_id: str) -> TrackingResult:
         normalized = tracking_id.upper().strip()
         if self._track17 is None:

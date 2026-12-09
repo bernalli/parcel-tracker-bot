@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Marked detection-only `17track`-backed trackers as unconfigured when
+  `TRACK17_API_KEY` is unset so untrackable codes warn on add instead of burning
+  rate-limit tokens or creating spurious quarantine records, and stamped
+  `last_check_at` on `no_tracker` parcels so they do not re-evaluate every tick.
+- Cached registered `17track` IDs in memory to skip redundant `/register` POSTs
+  on recurring polls (falling back automatically if `17track` reports `-18019902`).
+- Added contextual Back buttons to detail, rename, and user-management guided
+  input prompts, and wired `/healthz` to check SQLite readiness (`503` on failure).
+
 ### Fixed
 
 - Carriers that send compressed (gzip) responses, 17track included, failed every

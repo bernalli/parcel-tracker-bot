@@ -108,6 +108,11 @@ class AbstractTracker(ABC):
     tracking_id_patterns: ClassVar[list[re.Pattern[str]]] = []
     url_patterns: ClassVar[list[re.Pattern[str]]] = []
 
+    @property
+    def is_configured(self) -> bool:
+        """True when this tracker has all required credentials/backends configured."""
+        return True
+
     def detect(self, tracking_id_or_url: str) -> bool:
         """Return True if this tracker can handle the given ID or URL."""
         for pattern in self.tracking_id_patterns:

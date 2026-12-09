@@ -926,8 +926,9 @@ async def _fetch_first(
     final_result: TrackingResult | None = None
     attempted = False
     tried_backends: set[str] = set()
+    configured = [t for t in matches if getattr(t, "is_configured", True)]
 
-    for tracker in matches:
+    for tracker in configured:
         backend = getattr(tracker, "backend_name", None) or tracker.name
         if backend in tried_backends:
             continue
@@ -1052,9 +1053,12 @@ async def _check_one_unlocked(  # noqa: PLR0913, C901
 
     Batch callers (asyncio.gather) ignore the return value — backward compatible.
     """
-    matches = detector.detect(parcel.tracking_number)
+    matches = [
+        t for t in detector.detect(parcel.tracking_number) if getattr(t, "is_configured", True)
+    ]
     if not matches:
-        logger.debug("No tracker matches for %s", parcel.tracking_number)
+        logger.debug("No configured tracker matches for %s", parcel.tracking_number)
+        await parcel_repo.set_last_check_at(parcel.tracking_number, now(), user_id=user_id)
         return "no_tracker"
 
     final_result, attempted = await _fetch_first(

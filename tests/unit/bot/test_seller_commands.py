@@ -253,3 +253,22 @@ async def test_login_link_works_in_a_private_chat(ctx) -> None:
     update.effective_chat = SimpleNamespace(id=10, type="private")
     await seller_commands.cmd_web(update, ctx)  # type: ignore[arg-type]
     assert "login?t=" in update.message.reply_text.await_args.args[0]
+
+
+async def test_guided_prompts_have_contextual_back_buttons(ctx) -> None:
+    q = _cb_update("detail:recipient:TN1")
+    await seller_commands.ask_detail(q, ctx, "recipient", "TN1")  # type: ignore[arg-type]
+    markup = q.callback_query.edit_message_text.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].callback_data == "parcel:details:TN1"
+
+    rename_q = _cb_update("parcel:rename:TN1")
+    await callbacks.handle_callback(rename_q, ctx)  # type: ignore[arg-type]
+    rename_markup = rename_q.callback_query.edit_message_text.await_args.kwargs["reply_markup"]
+    assert rename_markup.inline_keyboard[0][0].callback_data == "parcel:open:TN1"
+
+    cfg = ctx.bot_data["config"]
+    cfg.admin_user_ids = frozenset({10})
+    user_q = _cb_update("action:adduser", user_id=10)
+    await callbacks.handle_callback(user_q, ctx)  # type: ignore[arg-type]
+    user_markup = user_q.callback_query.edit_message_text.await_args.kwargs["reply_markup"]
+    assert user_markup.inline_keyboard[0][0].callback_data == "action:users"
