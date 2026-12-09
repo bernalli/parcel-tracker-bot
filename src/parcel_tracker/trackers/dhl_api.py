@@ -52,12 +52,21 @@ _FAILURE_REFINEMENTS = frozenset(
 )
 
 
-def _location(node: dict[str, Any] | None) -> str | None:
+def _location(node: Any) -> str | None:
     """'City, CC' from a DHL location node ('Bonn, DE'); None when empty."""
-    address = ((node or {}).get("location") or {}).get("address") or {}
+    if not isinstance(node, dict):
+        return None
+    loc = node.get("location")
+    address = loc.get("address") if isinstance(loc, dict) else None
+    if not isinstance(address, dict):
+        return None
     locality = str(address.get("addressLocality") or "").strip()
     country = str(address.get("countryCode") or "").strip().upper()
-    if locality and country and not locality.upper().endswith(country):
+    if (
+        locality
+        and country
+        and not re.search(rf"(?:^|[,\s\-]){re.escape(country)}$", locality.upper())
+    ):
         return f"{locality}, {country}"
     return locality or country or None
 
@@ -142,16 +151,24 @@ class DhlApiTracker(AbstractTracker):
                 error="non-JSON response",
                 error_kind=FetchError.TRANSIENT,
             )
+        if not isinstance(payload, dict):
+            return TrackingResult(
+                tracking_number=normalized,
+                found=False,
+                error="malformed JSON response",
+                error_kind=FetchError.TRANSIENT,
+            )
         return self.parse(normalized, payload)
 
     @staticmethod
     def parse(tracking_id: str, payload: Any) -> TrackingResult:
         shipments = payload.get("shipments") if isinstance(payload, dict) else None
-        if not shipments or not isinstance(shipments[0], dict):
+        if not isinstance(shipments, list) or not shipments or not isinstance(shipments[0], dict):
             return TrackingResult(tracking_number=tracking_id, found=False)
         shipment: dict[str, Any] = shipments[0]
         service = str(shipment.get("service") or "")
         carrier = _SERVICE_NAMES.get(service, "DHL")
+        raw_events = shipment.get("events")
         events = [
             TrackingEvent(
                 time=str(ev.get("timestamp") or ""),
@@ -159,12 +176,14 @@ class DhlApiTracker(AbstractTracker):
                 location=_location(ev),
                 carrier=carrier,
             )
-            for ev in shipment.get("events") or []
+            for ev in (raw_events if isinstance(raw_events, list) else [])
             if isinstance(ev, dict) and _event_text(ev)
         ]
-        latest: dict[str, Any] = shipment.get("status") or {}
+        raw_latest = shipment.get("status")
+        latest: dict[str, Any] = raw_latest if isinstance(raw_latest, dict) else {}
         latest_text = _event_text(latest) or (events[0].description if events else "")
-        status = map_status(latest.get("statusCode"), latest_text)
+        raw_code = latest.get("statusCode")
+        status = map_status(raw_code if isinstance(raw_code, str) else None, latest_text)
         return TrackingResult(
             tracking_number=tracking_id,
             found=True,

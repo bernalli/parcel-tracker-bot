@@ -73,3 +73,38 @@ def test_release_tag_input_is_validated_before_use() -> None:
     validate = text.index("Validate tag")
     assert validate < text.index("actions/checkout")
     assert "RELEASE_TAG: ${{ inputs.tag }}" in text
+    assert "--current --strip header" in text
+
+
+def test_docker_sbom_release_preserves_prerelease_flags() -> None:
+    text = next(p for p in WORKFLOWS if p.name == "docker.yml").read_text()
+    assert "prerelease: ${{ contains(github.ref, '-rc.') }}" in text
+    assert "make_latest: ${{ contains(github.ref, '-rc.') && 'false' || 'true' }}" in text
+
+
+def test_tree_scan_fails_closed_on_invalid_path_regex() -> None:
+    import os
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[2]
+    script = repo / ".github" / "scripts" / "tree-scan.sh"
+    env = os.environ.copy()
+    env.update(
+        {
+            "LEAK_WORD_TERMS": "nevermatchword_xyz",
+            "LEAK_PHRASE_TERMS": "nevermatchphrase_xyz",
+            "LEAK_NAME_TERMS": "nevermatchname_xyz",
+            "LEAK_PII_TERMS": "nevermatchpii_xyz",
+            "LEAK_PATH_TERMS": "[invalid-unclosed-regex",
+            "LEAK_EXCLUDE_PATHS": "",
+        }
+    )
+    proc = subprocess.run(  # noqa: S603
+        ["/bin/bash", str(script)],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 3

@@ -179,6 +179,11 @@ Bug reports, couriers, translations and documentation fixes are welcome. Read
 dashboard on demo data with `python scripts/demo_web.py`. This project follows
 the [code of conduct](CODE_OF_CONDUCT.md).
 
+## Contributors
+
+- [@NitzanGeller](https://github.com/NitzanGeller) — fixed compressed HTTP
+  response double-decompression (#73)
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Copyright © 2026 Samuele Martinalli and

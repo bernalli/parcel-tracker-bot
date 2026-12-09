@@ -24,22 +24,26 @@ from parcel_tracker.db.models import ShipmentStatus, TrackingEvent
 logger = logging.getLogger(__name__)
 
 
-def _fmt_location(address: dict[str, Any] | None) -> str | None:
+def _fmt_location(address: Any) -> str | None:
     """Build a 'City, Country' string from a 17track address object; None if empty."""
-    if not address:
+    if not isinstance(address, dict):
         return None
-    city = (address.get("city") or "").strip()
-    country = (address.get("country") or address.get("country_iso") or "").strip()
+    city = str(address.get("city") or "").strip()
+    country = str(address.get("country") or address.get("country_iso") or "").strip()
     parts = [p for p in (city, country) if p]
     return ", ".join(parts) or None
 
 
-def _event_location(evt: dict[str, Any]) -> str | None:
+def _event_location(evt: Any) -> str | None:
     """Resolve an event's place: prefer the structured ``address`` object, fall back to
     the freeform ``location`` string. 17track frequently leaves ``address`` all-null and
     only fills ``location`` (observed live for UPS, e.g. 'VALMADRERA, IT') — without this
     fallback those parcels lose their position entirely and never render a map."""
-    return _fmt_location(evt.get("address")) or (evt.get("location") or "").strip() or None
+    if not isinstance(evt, dict):
+        return None
+    loc = evt.get("location")
+    loc_str = loc.strip() if isinstance(loc, str) else ""
+    return _fmt_location(evt.get("address")) or loc_str or None
 
 
 _STATUS_MAP: dict[str, ShipmentStatus] = {
@@ -93,7 +97,9 @@ class Track17Tracker(AbstractTracker):
     async def fetch(self, tracking_id: str) -> TrackingResult:
         normalized = tracking_id.upper().strip()
         try:
-            await self._register(normalized)
+            reg_error = await self._register(normalized)
+            if reg_error is not None:
+                return reg_error
             return await self._gettrackinfo(normalized)
         except Exception as exc:  # noqa: BLE001 (instrumentation: any error → return not-found result)
             logger.exception(
@@ -108,18 +114,62 @@ class Track17Tracker(AbstractTracker):
                 error_kind=classify_exception(exc),
             )
 
-    async def _register(self, tracking_id: str) -> None:
+    def _http_error(self, tracking_id: str, status_code: int) -> TrackingResult:
+        return TrackingResult(
+            tracking_number=tracking_id,
+            found=False,
+            error=f"HTTP {status_code}",
+            error_kind=classify_status(status_code),
+        )
+
+    async def _register(self, tracking_id: str) -> TrackingResult | None:
         """Register the tracking ID with 17track (idempotent server-side)."""
         payload = [{"number": tracking_id}]
-        await self._http_client.post(self.REGISTER_URL, json=payload, headers=self._headers)
+        response = await self._http_client.post(
+            self.REGISTER_URL, json=payload, headers=self._headers
+        )
+        if response.status_code != 200:  # noqa: PLR2004
+            return self._http_error(tracking_id, response.status_code)
+        return None
+
+    def _extract_events(self, providers: list[Any]) -> tuple[list[TrackingEvent], str | None]:
+        events: list[TrackingEvent] = []
+        carrier_name: str | None = None
+        for provider in providers:
+            if not isinstance(provider, dict):
+                continue
+            prov_info = provider.get("provider")
+            pname = prov_info.get("name") if isinstance(prov_info, dict) else None
+            provider_name = pname if isinstance(pname, str) and pname else None
+            if carrier_name is None and provider_name is not None:
+                carrier_name = provider_name
+            raw_events = provider.get("events")
+            if not isinstance(raw_events, list):
+                continue
+            for evt in raw_events:
+                if not isinstance(evt, dict):
+                    continue
+                time_iso = evt.get("time_iso")
+                desc = evt.get("description")
+                events.append(
+                    TrackingEvent(
+                        time=time_iso if isinstance(time_iso, str) else "",
+                        description=desc if isinstance(desc, str) else "",
+                        location=_event_location(evt),
+                        carrier=provider_name,
+                    )
+                )
+        return events, carrier_name
 
     async def _gettrackinfo(self, tracking_id: str) -> TrackingResult:
         payload = [{"number": tracking_id}]
         response = await self._http_client.post(
             self.STATUS_URL, json=payload, headers=self._headers
         )
+        if response.status_code != 200:  # noqa: PLR2004
+            return self._http_error(tracking_id, response.status_code)
         try:
-            data: dict[str, Any] = response.json()
+            data: Any = response.json()
         except json.JSONDecodeError:
             # Observed live: 17track occasionally answers with a non-JSON body
             # (rate-limit / upstream hiccup). Keep the diagnostics the traceback
@@ -135,48 +185,55 @@ class Track17Tracker(AbstractTracker):
                 tracking_number=tracking_id,
                 found=False,
                 error=f"non-JSON response (HTTP {response.status_code})",
-                # A 200 with a non-JSON body is the upstream hiccup described above.
-                error_kind=(
-                    FetchError.TRANSIENT
-                    if response.status_code == 200  # noqa: PLR2004
-                    else classify_status(response.status_code)
-                ),
+                error_kind=FetchError.TRANSIENT,
             )
-        accepted = data.get("data", {}).get("accepted", []) or []
-        if not accepted:
+        if not isinstance(data, dict):
+            return TrackingResult(
+                tracking_number=tracking_id,
+                found=False,
+                error="malformed JSON response",
+                error_kind=FetchError.TRANSIENT,
+            )
+        inner = data.get("data")
+        accepted = inner.get("accepted") if isinstance(inner, dict) else None
+        if not isinstance(accepted, list) or not accepted or not isinstance(accepted[0], dict):
+            code = data.get("code")
+            if isinstance(code, int) and code != 0:
+                return TrackingResult(
+                    tracking_number=tracking_id,
+                    found=False,
+                    error=f"17track code {code}",
+                    error_kind=FetchError.TRANSIENT,
+                )
             return TrackingResult(tracking_number=tracking_id, found=False)
 
-        item = accepted[0]
-        track_info = item.get("track_info") or {}
-        latest = track_info.get("latest_status") or {}
-        latest_event = track_info.get("latest_event") or {}
-        providers = (track_info.get("tracking") or {}).get("providers") or []
+        track_info = accepted[0].get("track_info")
+        if not isinstance(track_info, dict):
+            return TrackingResult(tracking_number=tracking_id, found=False)
+        latest = track_info.get("latest_status")
+        latest_dict = latest if isinstance(latest, dict) else {}
+        latest_event = track_info.get("latest_event")
+        latest_event_dict = latest_event if isinstance(latest_event, dict) else {}
+        tracking_obj = track_info.get("tracking")
+        raw_providers = tracking_obj.get("providers") if isinstance(tracking_obj, dict) else None
+        providers = raw_providers if isinstance(raw_providers, list) else []
 
-        events: list[TrackingEvent] = []
-        for provider in providers:
-            provider_name = (provider.get("provider") or {}).get("name")
-            for evt in provider.get("events") or []:
-                events.append(
-                    TrackingEvent(
-                        # 17track sends explicit nulls; the event fields are typed str.
-                        time=evt.get("time_iso") or "",
-                        description=evt.get("description") or "",
-                        location=_event_location(evt),
-                        carrier=provider_name,
-                    )
-                )
-
-        # Surface the delivering carrier (first provider) so the scheduler's
-        # reconcile can clear the "?" placeholder on the parcel row.
-        carrier_name = (providers[0].get("provider") or {}).get("name") if providers else None
-
+        events, carrier_name = self._extract_events(providers)
+        raw_status = latest_dict.get("status")
+        status = (
+            _STATUS_MAP.get(raw_status, ShipmentStatus.NOT_FOUND)
+            if isinstance(raw_status, str)
+            else ShipmentStatus.NOT_FOUND
+        )
+        last_desc = latest_event_dict.get("description")
+        last_time = latest_event_dict.get("time_iso")
         return TrackingResult(
             tracking_number=tracking_id,
             found=True,
             carrier_name=carrier_name,
-            status=_STATUS_MAP.get(latest.get("status", ""), ShipmentStatus.NOT_FOUND),
-            last_event=latest_event.get("description"),
-            last_event_time=latest_event.get("time_iso"),
-            last_location=_event_location(latest_event),
+            status=status,
+            last_event=last_desc if isinstance(last_desc, str) else None,
+            last_event_time=last_time if isinstance(last_time, str) else None,
+            last_location=_event_location(latest_event_dict),
             events=events,
         )

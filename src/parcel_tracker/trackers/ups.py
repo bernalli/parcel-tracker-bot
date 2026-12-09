@@ -16,6 +16,7 @@ from parcel_tracker.core.tracker_base import (
     classify_exception,
     classify_status,
     last_location_from,
+    select_first,
 )
 from parcel_tracker.db.models import ShipmentStatus, TrackingEvent
 
@@ -118,10 +119,12 @@ class UpsTracker(AbstractTracker):
 
         events: list[TrackingEvent] = []
         for row in soup.select(".activity-row, .ups-activity-row, tr.activity"):
-            date_el = row.select_one(".activity-date, .activity-time, .date, td:nth-child(1)")
-            loc_el = row.select_one(".activity-location, .location, td:nth-child(2)")
-            desc_el = row.select_one(
-                ".activity-description, .activity-status, .description, td:nth-child(3)"
+            date_el = select_first(
+                row, ".activity-date", ".activity-time", ".date", "td:nth-child(1)"
+            )
+            loc_el = select_first(row, ".activity-location", ".location", "td:nth-child(2)")
+            desc_el = select_first(
+                row, ".activity-description", ".activity-status", ".description", "td:nth-child(3)"
             )
             if not desc_el:
                 continue
@@ -144,7 +147,7 @@ class UpsTracker(AbstractTracker):
                 carrier_name="UPS",
             )
 
-        status_el = soup.select_one(".package-status, .tracking-status, .shipment-status")
+        status_el = select_first(soup, ".package-status", ".tracking-status", ".shipment-status")
         status_raw = status_el.get_text(strip=True) if status_el else events[0].description
         status = self._map_status(status_raw)
 

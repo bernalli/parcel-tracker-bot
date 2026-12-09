@@ -270,7 +270,12 @@ fi
 # STAGE: PATH — tracked paths matching LEAK_PATH_TERMS. The path is the
 # finding.
 # ---------------------------------------------------------------------------
-grep -z -E "$PATH_TERMS" "$tracked_file" > "$path_hits" || true
+_rc=0
+grep -z -E -e "$PATH_TERMS" "$tracked_file" > "$path_hits" || _rc=$?
+if [ "$_rc" -gt 1 ]; then
+    echo "tree-scan: invalid regex in LEAK_PATH_TERMS (grep rc=$_rc), unable to measure" >&2
+    exit 3
+fi
 path_count="$(count_nul "$path_hits")"
 if [ "$path_count" -gt 0 ]; then
     fail=1
@@ -288,10 +293,29 @@ fi
 # PII stage.
 # ---------------------------------------------------------------------------
 pathterm_hits="$(mktemp)"; pathterm_tmp="$(mktemp)"
-grep -z -w -E "$WORD_TERMS|$NAME_TERMS" "$tracked_file" > "$pathterm_tmp" || true
-grep -z -E "$PHRASE_TERMS" "$tracked_file" >> "$pathterm_tmp" || true
-grep -z -E "$PII_TERMS" "$tracked_file" 2>/dev/null \
-    | grep -z -v -E "$PII_ALLOW" >> "$pathterm_tmp" || true
+_rc=0
+grep -z -w -E -e "$WORD_TERMS|$NAME_TERMS" "$tracked_file" > "$pathterm_tmp" || _rc=$?
+if [ "$_rc" -gt 1 ]; then
+    rm -f "$pathterm_tmp" "$pathterm_hits"
+    echo "tree-scan: invalid regex in WORD/NAME path-terms (grep rc=$_rc), unable to measure" >&2
+    exit 3
+fi
+_rc=0
+grep -z -E -e "$PHRASE_TERMS" "$tracked_file" >> "$pathterm_tmp" || _rc=$?
+if [ "$_rc" -gt 1 ]; then
+    rm -f "$pathterm_tmp" "$pathterm_hits"
+    echo "tree-scan: invalid regex in PHRASE path-terms (grep rc=$_rc), unable to measure" >&2
+    exit 3
+fi
+grep -z -E -e "$PII_TERMS" "$tracked_file" 2>/dev/null \
+    | grep -z -v -E -e "$PII_ALLOW" >> "$pathterm_tmp" || true
+_pii_rc=("${PIPESTATUS[@]}")
+if [ "${_pii_rc[0]:-0}" -gt 1 ] || [ "${_pii_rc[1]:-0}" -gt 1 ]; then
+    rm -f "$pathterm_tmp" "$pathterm_hits"
+    echo "tree-scan: invalid regex in PII path-terms (grep rc=${_pii_rc[0]:-0}/${_pii_rc[1]:-0}), unable to measure" >&2
+    exit 3
+fi
+unset _rc _pii_rc
 sort -z -u "$pathterm_tmp" > "$pathterm_hits"
 pathterm_count="$(count_nul "$pathterm_hits")"
 rm -f "$pathterm_tmp"
@@ -339,7 +363,14 @@ excludepaths_count="$(count_nul "$excludepaths_hits")"
 echo "tree-scan: $excludepaths_count files excluded from the 4 content stages by LEAK_EXCLUDE_PATHS (never from the PATH stage)" >&2
 
 sort -z -u "$path_hits" "$large_file" "$excludepaths_hits" > "$content_excl"
-grep -z -E "$ATTRIBUTION_PATHS" "$tracked_file" > "${tracked_file}.attrib" || true
+_attrib_rc=0
+grep -z -E -e "$ATTRIBUTION_PATHS" "$tracked_file" > "${tracked_file}.attrib" || _attrib_rc=$?
+if [ "$_attrib_rc" -gt 1 ]; then
+    rm -f "${tracked_file}.attrib"
+    echo "tree-scan: invalid regex in ATTRIBUTION_PATHS (grep rc=$_attrib_rc), unable to measure" >&2
+    exit 3
+fi
+unset _attrib_rc
 sort -z -u "$content_excl" "${tracked_file}.attrib" > "$name_excl"
 rm -f "${tracked_file}.attrib"
 

@@ -124,7 +124,7 @@ async def seed(db: str, *, shipments: int = 32, seed_value: int = 7) -> None:
         created = now - timedelta(days=age)
         events = [
             TrackingEvent(
-                time=(created + timedelta(hours=6)).isoformat(),
+                time=min(created + timedelta(hours=6), now).isoformat(),
                 description="Shipment information received",
                 location=route[0],
             ),

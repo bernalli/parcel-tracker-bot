@@ -88,3 +88,20 @@ def test_empty_or_malformed_payload() -> None:
     assert minimal.found
     assert minimal.status is ShipmentStatus.DELIVERED
     assert minimal.carrier_name == "DHL"
+
+
+def test_location_country_word_boundary_preserved() -> None:
+    from parcel_tracker.trackers.dhl_api import _location
+
+    belgrade = {"location": {"address": {"addressLocality": "Belgrade", "countryCode": "DE"}}}
+    bonn = {"location": {"address": {"addressLocality": "Bonn, DE", "countryCode": "DE"}}}
+    assert _location(belgrade) == "Belgrade, DE"
+    assert _location(bonn) == "Bonn, DE"
+
+
+async def test_non_dict_json_is_transient(tracker: DhlApiTracker) -> None:
+    with respx.mock() as mock:
+        mock.get(DhlApiTracker.API_URL).respond(200, json=["unexpected"])
+        result = await tracker.fetch("1234567890")
+    assert not result.found
+    assert result.error_kind is FetchError.TRANSIENT
