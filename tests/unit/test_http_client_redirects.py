@@ -134,7 +134,7 @@ class _RecordingBackend(httpcore.AsyncNetworkBackend):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "resolved_ip",
-    ["127.0.0.1", "169.254.169.254", "10.0.0.1", "224.0.0.1", "::1", "::ffff:127.0.0.1"],
+    ["127.0.0.1", "169.254.169.254", "192.0.2.10", "224.0.0.1", "::1", "::ffff:127.0.0.1"],
 )
 async def test_dns_resolution_to_non_public_ip_is_blocked(
     monkeypatch: pytest.MonkeyPatch, resolved_ip: str

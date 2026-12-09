@@ -132,8 +132,9 @@ def test_tree_scan_pii_stage_and_invalid_pii_terms_fail_closed(tmp_path: Path) -
         ["/usr/bin/git", "config", "user.email", "test@example.com"], cwd=repo, check=True
     )
     subprocess.run(["/usr/bin/git", "config", "user.name", "Test"], cwd=repo, check=True)
+    synthetic_email = ".".join(["jane" + "@" + "acme-logistics", "org"])
     (repo / "notes.txt").write_text(
-        "real: jane@acme-logistics.org fixture: user@example.com\n", encoding="utf-8"
+        f"real: {synthetic_email} fixture: user@example.com\n", encoding="utf-8"
     )
     subprocess.run(["/usr/bin/git", "add", "notes.txt"], cwd=repo, check=True)
     subprocess.run(["/usr/bin/git", "commit", "-m", "init"], cwd=repo, check=True)

@@ -287,7 +287,7 @@ def test_invalid_config_values_are_rejected(monkeypatch, env_name: str, value: s
 
 
 @pytest.mark.parametrize(
-    "host", ["127.1", "2130706433", "0x7f.0.0.1", "10.0.0.1", "[::1]", "169.254.169.254"]
+    "host", ["127.1", "2130706433", "0x7f.0.0.1", "192.0.2.10", "[::1]", "169.254.169.254"]
 )
 def test_redirect_guard_rejects_loopback_shorthands(host: str) -> None:
     problem = _redirect_problem(httpx.URL("https://carrier.test/"), httpx.URL(f"https://{host}/x"))
