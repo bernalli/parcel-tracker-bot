@@ -87,7 +87,7 @@ def _int(raw: str | None, default: int) -> int:
 async def _json_body(request: web.Request) -> dict[str, Any]:
     try:
         body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, LookupError) as exc:
         raise web.HTTPBadRequest(reason="body must be JSON") from exc
     if not isinstance(body, dict):
         raise web.HTTPBadRequest(reason="body must be a JSON object")
@@ -128,9 +128,16 @@ async def list_shipments(request: web.Request) -> web.StreamResponse:
     )
 
 
+def _validated_tags(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, str)):
+        raise web.HTTPBadRequest(reason="tags must be a list, string, or null")
+    return clean_tags(raw)
+
+
 async def create_shipment(request: web.Request) -> web.StreamResponse:
     body = await _json_body(request)
-    tags = body.get("tags")
     data = ShipmentInput(
         tracking_number=str(body.get("tracking_number") or ""),
         name=_opt(body.get("name")),
@@ -138,7 +145,7 @@ async def create_shipment(request: web.Request) -> web.StreamResponse:
         recipient=_opt(body.get("recipient")),
         destination=_opt(body.get("destination")),
         notes=_opt(body.get("notes")),
-        tags=clean_tags(tags if isinstance(tags, list | str) else None),
+        tags=_validated_tags(body.get("tags")),
     )
     config = bot_data(request)["config"]
     outcome, parcel = await add_shipment(
@@ -180,11 +187,11 @@ async def update_shipment(request: web.Request) -> web.StreamResponse:
         if key in body:
             fields[key] = clip_field(key, _opt(body[key]))
     if "tags" in body:
-        tags = body["tags"]
-        fields["tags"] = clean_tags(tags if isinstance(tags, list | str) else None)
+        fields["tags"] = _validated_tags(body["tags"])
     await _repo(request).update_details(parcel.tracking_number, user_id=parcel.user_id, **fields)
     updated = await _repo(request).get_for_user(parcel.tracking_number, user_id=parcel.user_id)
-    assert updated is not None  # noqa: S101
+    if updated is None:
+        raise web.HTTPNotFound(reason="shipment not found")
     return web.json_response(serialize(request, updated, now=datetime.now(UTC)))
 
 

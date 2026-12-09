@@ -181,7 +181,15 @@ async def env(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
 async def login(env: SimpleNamespace, user_id: int = OWNER) -> str:
     """Sign in through the real login flow; returns the CSRF token."""
     token = await env.bot_data["web_repo"].create_login_token(user_id)
-    resp = await env.client.post("/login", data={"t": token}, allow_redirects=False)
+    login_page = await env.client.get(f"/login?t={token}")
+    login_html = await login_page.text()
+    login_match = re.search(r'name="csrf" value="([^"]+)"', login_html)
+    assert login_match, "login csrf token not found"
+    resp = await env.client.post(
+        "/login",
+        data={"t": token, "csrf": login_match.group(1)},
+        allow_redirects=False,
+    )
     assert resp.status == 303, await resp.text()
     page = await env.client.get("/settings")
     html = await page.text()

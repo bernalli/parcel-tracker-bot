@@ -133,3 +133,32 @@ async def test_public_map_shares_the_cache(env) -> None:
     await login(env)
     assert (await env.client.get(f"/shipments/{await _id(env)}/map.png")).status == 200
     assert len(renderer.calls) == 1
+
+
+async def test_concurrent_map_requests_share_single_render_and_negative_cache(env) -> None:
+    import asyncio
+    import time
+
+    class _SlowRenderer(StubRenderer):
+        def render_route(self, waypoints: list[tuple[float, float]], *, mode: str) -> bytes:
+            time.sleep(0.05)
+            return super().render_route(waypoints, mode=mode)
+
+    _, renderer = _enable_maps(env, renderer=_SlowRenderer())
+    await env.bot_data["parcel_repo"].set_share_token(
+        CODE, user_id=OWNER, token="herd-token-000000"
+    )
+    resps = await asyncio.gather(
+        *(env.client.get("/t/herd-token-000000/map.png") for _ in range(10))
+    )
+    assert all(r.status == 200 for r in resps)
+    assert len(renderer.calls) == 1
+
+    # Failure is negative-cached briefly instead of hammering the renderer on every hit.
+    _, fail_renderer = _enable_maps(env, renderer=StubRenderer(fail=True))
+    await env.bot_data["parcel_repo"].touch_change(
+        CODE, datetime.now(UTC) + timedelta(minutes=10), user_id=OWNER
+    )
+    for _ in range(3):
+        assert (await env.client.get("/t/herd-token-000000/map.png")).status == 404
+    assert len(fail_renderer.calls) == 1

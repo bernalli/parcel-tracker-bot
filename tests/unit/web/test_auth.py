@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import re
+
 from tests.unit.web.conftest import OWNER, STRANGER, login
+
+
+async def _login_csrf(env, token: str) -> str:
+    page = await env.client.get(f"/login?t={token}")
+    match = re.search(r'name="csrf" value="([^"]+)"', await page.text())
+    assert match
+    return match.group(1)
 
 
 async def test_anonymous_is_sent_to_login(env) -> None:
@@ -18,8 +27,13 @@ async def test_get_with_token_does_not_consume_it(env) -> None:
     token = await env.bot_data["web_repo"].create_login_token(OWNER)
     page = await env.client.get(f"/login?t={token}")
     assert page.status == 200
-    assert token in await page.text()
-    resp = await env.client.post("/login", data={"t": token}, allow_redirects=False)
+    body = await page.text()
+    assert token in body
+    match = re.search(r'name="csrf" value="([^"]+)"', body)
+    assert match
+    resp = await env.client.post(
+        "/login", data={"t": token, "csrf": match.group(1)}, allow_redirects=False
+    )
     assert resp.status == 303
     cookie = resp.cookies["ptb_session"]
     assert cookie["httponly"]
@@ -28,17 +42,20 @@ async def test_get_with_token_does_not_consume_it(env) -> None:
 
 async def test_login_token_is_single_use(env) -> None:
     token = await env.bot_data["web_repo"].create_login_token(OWNER)
-    first = await env.client.post("/login", data={"t": token}, allow_redirects=False)
+    csrf1 = await _login_csrf(env, token)
+    first = await env.client.post("/login", data={"t": token, "csrf": csrf1}, allow_redirects=False)
     assert first.status == 303
     env.client.session.cookie_jar.clear()
-    second = await env.client.post("/login", data={"t": token}, allow_redirects=False)
+    csrf2 = await _login_csrf(env, token)
+    second = await env.client.post("/login", data={"t": token, "csrf": csrf2}, allow_redirects=False)
     assert second.status == 400
     assert "expired" in (await second.text()).lower()
 
 
 async def test_unauthorised_user_cannot_sign_in(env) -> None:
     token = await env.bot_data["web_repo"].create_login_token(STRANGER)
-    resp = await env.client.post("/login", data={"t": token}, allow_redirects=False)
+    csrf = await _login_csrf(env, token)
+    resp = await env.client.post("/login", data={"t": token, "csrf": csrf}, allow_redirects=False)
     assert resp.status == 400
 
 
@@ -93,10 +110,13 @@ async def test_html_404_page(env) -> None:
     assert "Not found" in await resp.text()
 
 
-async def _post_login(env, headers: dict[str, str]) -> tuple[int, str]:
+async def _post_login(env, headers: dict[str, str], *, fetch_csrf: bool = True) -> tuple[int, str]:
     token = await env.bot_data["web_repo"].create_login_token(OWNER)
+    data = {"t": token}
+    if fetch_csrf:
+        data["csrf"] = await _login_csrf(env, token)
     resp = await env.client.post(
-        "/login", data={"t": token}, headers=headers, allow_redirects=False
+        "/login", data=data, headers=headers, allow_redirects=False
     )
     return resp.status, token
 
@@ -114,6 +134,33 @@ async def test_sign_in_posted_from_another_site_is_refused(env) -> None:
         )
         # The refused attempt did not burn the token.
         assert await env.bot_data["web_repo"].consume_login_token(token) == OWNER
+
+
+async def test_sandboxed_origin_null_login_csrf_without_cookie_is_refused(env) -> None:
+    status, token = await _post_login(env, {"Origin": "null"}, fetch_csrf=False)
+    assert status == 403
+    assert await env.bot_data["web_repo"].consume_login_token(token) == OWNER
+
+
+async def test_malformed_login_body_returns_400_not_500(env) -> None:
+    bad_utf8 = await env.client.post(
+        "/login",
+        data=b"t=\xff\xfe",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert bad_utf8.status == 400
+    bad_charset = await env.client.post(
+        "/login",
+        data=b"t=abc",
+        headers={"Content-Type": "application/x-www-form-urlencoded; charset=bogus"},
+    )
+    assert bad_charset.status == 400
+    bad_multipart = await env.client.post(
+        "/login",
+        data=b"junk",
+        headers={"Content-Type": "multipart/form-data"},
+    )
+    assert bad_multipart.status == 400
 
 
 async def test_sign_in_from_the_dashboard_itself_works(env) -> None:

@@ -7,6 +7,7 @@ one database and one set of trackers.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import OrderedDict
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 from aiohttp import web
 
 from parcel_tracker.web import api, auth, public, views
-from parcel_tracker.web.keys import BOT_DATA, JINJA, MAP_CACHE
+from parcel_tracker.web.keys import BOT_DATA, JINJA, MAP_CACHE, MAP_INFLIGHT, MAP_SEMAPHORE
 from parcel_tracker.web.render import build_environment
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,8 @@ def create_app(bot_data: dict[str, Any]) -> web.Application:
     app[BOT_DATA] = bot_data
     app[JINJA] = build_environment()
     app[MAP_CACHE] = OrderedDict()
+    app[MAP_INFLIGHT] = {}
+    app[MAP_SEMAPHORE] = asyncio.Semaphore(4)
     app.add_routes(
         [
             web.get("/healthz", healthz),

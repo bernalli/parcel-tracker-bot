@@ -15,10 +15,11 @@
     var md = new Intl.DateTimeFormat(lang(), { month: "short", day: "numeric" });
     var rtf = typeof Intl.RelativeTimeFormat === "function" ? new Intl.RelativeTimeFormat(lang(), { numeric: "auto" }) : null;
     document.querySelectorAll("time[datetime]").forEach(function (el) {
-      var d = new Date(el.getAttribute("datetime"));
+      var raw = el.getAttribute("datetime") || "";
+      var d = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(raw + "T00:00:00") : new Date(raw);
       if (isNaN(d)) return;
       var mode = el.getAttribute("data-format") || "datetime";
-      el.title = dtf.format(d);
+      el.title = mode === "date" ? df.format(d) : dtf.format(d);
       if (mode === "date") { el.textContent = df.format(d); return; }
       if (mode === "relative" && rtf) {
         var secs = (d.getTime() - Date.now()) / 1000, abs = Math.abs(secs);
@@ -43,10 +44,10 @@
     function show(target, x, y) {
       if (!tip) { tip = document.createElement("div"); tip.className = "tooltip"; tip.setAttribute("role", "status"); document.body.appendChild(tip); }
       tip.textContent = target.getAttribute("data-tip");
+      tip.hidden = false;
       var w = tip.offsetWidth;
       tip.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, x - w / 2)) + "px";
       tip.style.top = Math.max(8, y - tip.offsetHeight - 12) + "px";
-      tip.hidden = false;
     }
     function hide() { if (tip) tip.hidden = true; }
     document.querySelectorAll("[data-tip]").forEach(function (el) {

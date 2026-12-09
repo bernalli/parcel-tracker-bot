@@ -103,3 +103,51 @@ async def test_stats(env) -> None:
     assert stats["stalled"] == 1
     assert stats["median_delivery_days"] == 3.5
     assert {c["carrier"] for c in stats["carriers"]} >= {"UPS", "DHL Paket"}
+
+
+async def test_invalid_charset_and_invalid_tags_return_400_json(env) -> None:
+    h = await _headers(env)
+    bad_charset = await env.client.post(
+        "/api/v1/shipments",
+        data=b'{"tracking_number": "ZZ12345678"}',
+        headers={**h, "Content-Type": "application/json; charset=bogus"},
+    )
+    assert bad_charset.status == 400
+    assert "error" in await bad_charset.json()
+
+    bad_tags_create = await env.client.post(
+        "/api/v1/shipments",
+        json={"tracking_number": "ZZ12345678", "tags": 123},
+        headers=h,
+    )
+    assert bad_tags_create.status == 400
+
+    bad_tags_patch = await env.client.patch(
+        "/api/v1/shipments/1Z999AA10123456784",
+        json={"tags": {"vip": True}},
+        headers=h,
+    )
+    assert bad_tags_patch.status == 400
+
+
+async def test_patch_concurrent_delete_returns_404_not_500(env, monkeypatch) -> None:
+    h = await _headers(env)
+    repo = env.bot_data["parcel_repo"]
+    orig_get = repo.get_for_user
+    calls = 0
+
+    async def vanish_on_second_get(code: str, *, user_id: int):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            return None
+        return await orig_get(code, user_id=user_id)
+
+    monkeypatch.setattr(repo, "get_for_user", vanish_on_second_get)
+    resp = await env.client.patch(
+        "/api/v1/shipments/1Z999AA10123456784",
+        json={"notes": "race"},
+        headers=h,
+    )
+    assert resp.status == 404
+    assert (await resp.json()) == {"error": "shipment not found"}

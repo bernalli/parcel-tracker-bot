@@ -43,8 +43,17 @@ async def test_dashboard_serves_while_the_bot_runs(tmp_path, monkeypatch) -> Non
         async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
             async with http.get(f"http://127.0.0.1:{port}/healthz") as resp:
                 assert resp.status == 200
+            async with http.get(f"http://127.0.0.1:{port}/login?t={token}") as resp:
+                assert resp.status == 200
+                import re
+
+                match = re.search(r'name="csrf" value="([^"]+)"', await resp.text())
+                assert match
+                login_csrf = match.group(1)
             async with http.post(
-                f"http://127.0.0.1:{port}/login", data={"t": token}, allow_redirects=False
+                f"http://127.0.0.1:{port}/login",
+                data={"t": token, "csrf": login_csrf},
+                allow_redirects=False,
             ) as resp:
                 assert resp.status == 303
             async with http.get(f"http://127.0.0.1:{port}/") as resp:

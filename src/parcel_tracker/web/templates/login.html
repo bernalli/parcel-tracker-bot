@@ -9,6 +9,7 @@
       <p class="secondary">{{ _("You opened a sign-in link from Telegram.") }}</p>
       <form method="post" action="/login">
         <input type="hidden" name="t" value="{{ token }}">
+        <input type="hidden" name="csrf" value="{{ login_csrf }}">
         <button class="btn btn-primary" type="submit">{{ _("Continue to the dashboard") }}</button>
       </form>
       <p class="hint">{{ _("The link works once and expires after 15 minutes.") }}</p>

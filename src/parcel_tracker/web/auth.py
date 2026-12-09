@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import hmac
 import logging
-from collections.abc import Awaitable, Callable
+import secrets
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -29,6 +30,7 @@ from parcel_tracker.web.keys import API_USER, BOT_DATA, SESSION
 logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "ptb_session"
+LOGIN_CSRF_COOKIE = "ptb_login_csrf"
 Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 # Paths reachable without a browser session.
@@ -135,6 +137,8 @@ async def error_pages(request: web.Request, handler: Handler) -> web.StreamRespo
 @web.middleware
 async def session_middleware(request: web.Request, handler: Handler) -> web.StreamResponse:
     """Attach the session; send anonymous browsers to /login; enforce CSRF on POST."""
+    if request.path.startswith(_PUBLIC_PREFIXES):
+        return await handler(request)
     cookie = request.cookies.get(SESSION_COOKIE)
     current = await web_repo(request).get_session(cookie) if cookie else None
     if current is not None and not await user_is_authorized(request, current.user_id):
@@ -142,7 +146,7 @@ async def session_middleware(request: web.Request, handler: Handler) -> web.Stre
         current = None
     if current is not None:
         request[SESSION] = current
-    if request.path.startswith(_PUBLIC_PREFIXES) or request.path == "/logout":
+    if request.path == "/logout":
         return await handler(request)
     if current is None:
         raise web.HTTPSeeOther("/login")
@@ -151,8 +155,16 @@ async def session_middleware(request: web.Request, handler: Handler) -> web.Stre
     return await handler(request)
 
 
+async def read_post(request: web.Request) -> Mapping[str, Any]:
+    """Parse form/multipart POST body, converting malformed encodings into HTTP 400."""
+    try:
+        return await request.post()
+    except (UnicodeDecodeError, LookupError, ValueError, RuntimeError) as exc:
+        raise web.HTTPBadRequest(text="Malformed request body.") from exc
+
+
 async def check_csrf(request: web.Request, current: WebSession) -> None:
-    form = await request.post()
+    form = await read_post(request)
     sent = form.get("csrf")
     # Compare bytes: compare_digest raises TypeError on non-ASCII str input.
     if not isinstance(sent, str) or not hmac.compare_digest(
@@ -194,7 +206,23 @@ async def login_page(request: web.Request) -> web.StreamResponse:
     from parcel_tracker.web.views import page  # noqa: PLC0415
 
     token = request.query.get("t", "")
-    return await page(request, "login.html", {"token": token, "error": None}, public=True)
+    login_csrf = secrets.token_urlsafe(24)
+    response = await page(
+        request,
+        "login.html",
+        {"token": token, "error": None, "login_csrf": login_csrf},
+        public=True,
+    )
+    response.set_cookie(
+        LOGIN_CSRF_COOKIE,
+        login_csrf,
+        max_age=900,
+        httponly=True,
+        samesite="Lax",
+        secure=_cookie_secure(request),
+        path="/login",
+    )
+    return response
 
 
 # Sec-Fetch-Site values of a form posted from the dashboard's own sign-in page.
@@ -202,23 +230,21 @@ _OWN_SITE_FETCH = frozenset({"same-origin", "none"})
 
 
 def _posted_from_another_site(request: web.Request) -> bool:
-    """True when the browser reports that the sign-in form came from another site.
-
-    Without this, a hostile page could post its owner's own sign-in token and
-    log the visitor into the attacker's account (login CSRF): whatever the victim
-    then added would land there. Sec-Fetch-Site is sent by every current browser.
-    Origin is only a fallback, because under ``Referrer-Policy: no-referrer``
-    browsers send ``Origin: null`` even for same-origin posts.
-    """
+    """True when the browser reports that the sign-in form came from another site."""
     fetch_site = request.headers.get("Sec-Fetch-Site")
     if fetch_site is not None:
         return fetch_site.lower() not in _OWN_SITE_FETCH
     origin = request.headers.get("Origin", "null")
     if origin == "null":
         return False
+    parsed_origin = urlsplit(origin)
+    origin_pair = (parsed_origin.scheme.lower(), parsed_origin.netloc.lower())
     public_url = str(getattr(bot_data(request)["config"], "web_public_url", "") or "")
-    own_hosts = {request.host.lower(), urlsplit(public_url).netloc.lower()}
-    return urlsplit(origin).netloc.lower() not in own_hosts
+    parsed_pub = urlsplit(public_url)
+    own_origins = {(request.scheme.lower(), request.host.lower())}
+    if parsed_pub.scheme and parsed_pub.netloc:
+        own_origins.add((parsed_pub.scheme.lower(), parsed_pub.netloc.lower()))
+    return origin_pair not in own_origins
 
 
 async def login_submit(request: web.Request) -> web.StreamResponse:
@@ -227,16 +253,32 @@ async def login_submit(request: web.Request) -> web.StreamResponse:
     if _posted_from_another_site(request):
         logger.warning("rejected a sign-in posted from another site")
         raise web.HTTPForbidden(text="Open the sign-in link from Telegram directly.")
-    form = await request.post()
+    form = await read_post(request)
+    cookie_csrf = request.cookies.get(LOGIN_CSRF_COOKIE) or ""
+    sent_csrf = form.get("csrf")
+    if (
+        not cookie_csrf
+        or not isinstance(sent_csrf, str)
+        or not hmac.compare_digest(sent_csrf.encode(), cookie_csrf.encode())
+    ):
+        logger.warning("rejected sign-in without valid login CSRF token")
+        raise web.HTTPForbidden(text="Open the sign-in link from Telegram directly.")
     token = form.get("t")
     uid = await web_repo(request).consume_login_token(token) if isinstance(token, str) else None
     if uid is None or not await user_is_authorized(request, uid):
-        return await page(
-            request, "login.html", {"token": "", "error": "expired"}, public=True, status=400
+        err_resp = await page(
+            request,
+            "login.html",
+            {"token": "", "error": "expired", "login_csrf": ""},
+            public=True,
+            status=400,
         )
+        err_resp.del_cookie(LOGIN_CSRF_COOKIE, path="/login")
+        return err_resp
     days = int(bot_data(request)["config"].web_session_days)
     session_id = await web_repo(request).create_session(uid, lifetime=timedelta(days=days))
     response = web.HTTPSeeOther("/")
+    response.del_cookie(LOGIN_CSRF_COOKIE, path="/login")
     set_session_cookie(request, response, session_id)
     logger.info("web login for user %s", uid)
     raise response
