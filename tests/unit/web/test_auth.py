@@ -47,7 +47,9 @@ async def test_login_token_is_single_use(env) -> None:
     assert first.status == 303
     env.client.session.cookie_jar.clear()
     csrf2 = await _login_csrf(env, token)
-    second = await env.client.post("/login", data={"t": token, "csrf": csrf2}, allow_redirects=False)
+    second = await env.client.post(
+        "/login", data={"t": token, "csrf": csrf2}, allow_redirects=False
+    )
     assert second.status == 400
     assert "expired" in (await second.text()).lower()
 
@@ -115,9 +117,7 @@ async def _post_login(env, headers: dict[str, str], *, fetch_csrf: bool = True) 
     data = {"t": token}
     if fetch_csrf:
         data["csrf"] = await _login_csrf(env, token)
-    resp = await env.client.post(
-        "/login", data=data, headers=headers, allow_redirects=False
-    )
+    resp = await env.client.post("/login", data=data, headers=headers, allow_redirects=False)
     return resp.status, token
 
 

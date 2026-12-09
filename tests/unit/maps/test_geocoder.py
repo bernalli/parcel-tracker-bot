@@ -31,3 +31,25 @@ def test_geocode_unknown_returns_none() -> None:
 
 def test_geocode_none_input() -> None:
     assert _geo().geocode(None) is None
+
+
+def test_geocode_primary_name_beats_foreign_alternate(tmp_path: Path) -> None:
+    tsv = tmp_path / "cities.tsv"
+    tsv.write_text(
+        "\n".join(
+            [
+                "BigTown\tBigTown\tVenice\t40.0\t-80.0\tUS",
+                "Venice\tVenice\tVenezia\t45.43\t12.33\tIT",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    geo = Geocoder(dataset_path=tsv)
+    assert geo.geocode("Venice") == (45.43, 12.33)
+
+
+def test_geocode_supports_italian_province_code(tmp_path: Path) -> None:
+    tsv = tmp_path / "cities.tsv"
+    tsv.write_text("Rome\tRome\tRoma\t41.9\t12.5\tIT\n", encoding="utf-8")
+    geo = Geocoder(dataset_path=tsv)
+    assert geo.geocode("Roma, RM") == (41.9, 12.5)

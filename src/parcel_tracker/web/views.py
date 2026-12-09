@@ -479,9 +479,7 @@ def _evict_map_cache(
 ) -> None:
     cache: OrderedDict[tuple[int, str, str], tuple[bytes | None, float]] = request.app[MAP_CACHE]
     for key in [
-        k
-        for k in cache
-        if k[0] == user_id and (tracking_number is None or k[1] == tracking_number)
+        k for k in cache if k[0] == user_id and (tracking_number is None or k[1] == tracking_number)
     ]:
         cache.pop(key, None)
 

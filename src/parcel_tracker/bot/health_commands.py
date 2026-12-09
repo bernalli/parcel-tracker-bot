@@ -48,7 +48,7 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if state is None or state.total_checks == 0:
             lines.append(
                 _("{emoji} <code>{name}</code> — no data yet").format(
-                    emoji=_GREEN, name=tracker.name
+                    emoji=_GREEN, name=html.escape(tracker.name)
                 )
             )
             continue
@@ -64,7 +64,7 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         lines.append(
             _("{emoji} <code>{name}</code> {pct}% — {checks} checks{note}").format(
                 emoji=emoji,
-                name=tracker.name,
+                name=html.escape(tracker.name),
                 pct=pct,
                 checks=state.total_checks,
                 note=quarantine_note,

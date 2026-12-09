@@ -18,6 +18,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+_MAX_MAP_CAPTION_LOC = 200
+_MAP_IN_FLIGHT: set[tuple[int, str]] = set()
+
+
+def _clip(value: str, limit: int) -> str:
+    return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
 def _is_admin(user_id: int, config: Config) -> bool:
     return is_admin(config, user_id)
 
@@ -64,10 +72,11 @@ async def cmd_map(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         parcels = await repo.list_active_for_user(user_id=user.id)
         await reply_to.reply_text(
             messages.menu_maps_title(),
-            reply_markup=parcel_picker_keyboard(parcels, "map"),
+            reply_markup=parcel_picker_keyboard(parcels, "map", page_action="nav:maps"),
             parse_mode="HTML",
         )
         return
+    from parcel_tracker.bot import throttle  # noqa: PLC0415
     from parcel_tracker.core.shipments import normalize_tracking_number  # noqa: PLC0415
 
     tracking_number = normalize_tracking_number(args[0])
@@ -81,25 +90,36 @@ async def cmd_map(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if map_renderer is None:
         await reply_to.reply_text(messages.map_no_position(tracking_number), parse_mode="HTML")
         return
+    key = (user.id, tracking_number)
+    if key in _MAP_IN_FLIGHT:
+        return
+    wait = throttle.MAP_RENDER.wait_seconds(key)
+    if wait:
+        await reply_to.reply_text(messages.try_again_in(wait), parse_mode="HTML")
+        return
     import asyncio  # noqa: PLC0415
 
     from parcel_tracker.maps.route import build_route_waypoints  # noqa: PLC0415
     from parcel_tracker.maps.transport import infer_transport_mode  # noqa: PLC0415
 
-    history = await repo.get_history(tracking_number, limit=50, user_id=user.id)
-    waypoints = build_route_waypoints(history, geocoder) if geocoder else []
-    if not waypoints:
-        await reply_to.reply_text(messages.map_no_position(tracking_number), parse_mode="HTML")
-        return
-    mode = infer_transport_mode(parcel.carrier_name, parcel.last_event)
+    _MAP_IN_FLIGHT.add(key)
     try:
+        history = await repo.get_history(tracking_number, limit=50, user_id=user.id)
+        waypoints = build_route_waypoints(history, geocoder) if geocoder else []
+        if not waypoints:
+            await reply_to.reply_text(messages.map_no_position(tracking_number), parse_mode="HTML")
+            return
+        mode = infer_transport_mode(parcel.carrier_name, parcel.last_event)
         png = await asyncio.to_thread(map_renderer.render_route, waypoints, mode=mode)
+        loc = _clip(parcel.last_location, _MAX_MAP_CAPTION_LOC) if parcel.last_location else None
         await context.bot.send_photo(
             chat_id=reply_to.chat_id,
             photo=png,
-            caption=f"📍 {messages.esc(parcel.last_location or tracking_number)}",
+            caption=f"📍 {messages.esc(loc or tracking_number)}",
             parse_mode="HTML",
         )
     except Exception:  # noqa: BLE001 — map is best-effort; degrade gracefully, never crash
         logger.warning("map render/send failed for %s", tracking_number, exc_info=True)
         await reply_to.reply_text(messages.map_no_position(tracking_number), parse_mode="HTML")
+    finally:
+        _MAP_IN_FLIGHT.discard(key)

@@ -61,11 +61,11 @@ async def cmd_delivered(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not delivered:
         await reply_to.reply_text(messages.no_delivered_parcels(), parse_mode="HTML")
         return
-    text = "\n".join(
+    lines = [
         f"✅ <code>{messages.esc(p.tracking_number)}</code> {messages.esc(p.name or '')}".rstrip()
         for p in delivered
-    )
-    await reply_to.reply_text(text, parse_mode="HTML")
+    ]
+    await messages.reply_html_chunks(reply_to, lines)
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

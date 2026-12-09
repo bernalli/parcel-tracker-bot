@@ -49,6 +49,7 @@ from parcel_tracker.bot.parcel_commands import (
     cmd_status,
     handle_message,
 )
+from parcel_tracker.bot.pending import clear_pending
 from parcel_tracker.bot.privacy_commands import cmd_forgetme
 from parcel_tracker.bot.seller_commands import cmd_export, cmd_web, handle_csv_document
 
@@ -67,6 +68,13 @@ NEW_MESSAGES = filters.UpdateType.MESSAGE
 
 # A Telegram command handler coroutine type alias matching CommandHandler's signature.
 CommandFn = Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, None]]
+
+
+async def _clear_pending_on_command_or_doc(
+    _update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Any slash command or file upload cancels an abandoned guided-input prompt."""
+    clear_pending(context)
 
 
 def register_handlers(
@@ -90,6 +98,14 @@ def register_handlers(
     # Then the sender's language, so every reply uses it instead of a
     # process-wide one (see bot/language.py).
     app.add_handler(TypeHandler(Update, apply_user_language), group=LANGUAGE_GROUP)
+    # Any slash command or document upload clears abandoned guided input first.
+    app.add_handler(
+        MessageHandler(
+            (filters.COMMAND | filters.Document.ALL) & NEW_MESSAGES,
+            _clear_pending_on_command_or_doc,
+        ),
+        group=LANGUAGE_GROUP,
+    )
 
     # Auth & navigation
     app.add_handler(CommandHandler("whoami", cmd_whoami, filters=NEW_MESSAGES))

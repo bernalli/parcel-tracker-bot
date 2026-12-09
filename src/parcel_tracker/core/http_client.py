@@ -124,12 +124,7 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """True when ``ip`` is globally routable (excluding multicast/reserved/mapped-private)."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return _is_public_ip(ip.ipv4_mapped)
-    return (
-        ip.is_global
-        and not ip.is_multicast
-        and not ip.is_unspecified
-        and not ip.is_reserved
-    )
+    return ip.is_global and not ip.is_multicast and not ip.is_unspecified and not ip.is_reserved
 
 
 def _redirect_problem(source: httpx.URL, target: httpx.URL) -> str | None:

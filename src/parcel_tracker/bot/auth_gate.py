@@ -18,6 +18,7 @@ from telegram import Update
 from telegram.ext import ApplicationHandlerStop, ContextTypes
 
 from parcel_tracker.bot import messages
+from parcel_tracker.i18n import using
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +64,9 @@ async def authorization_gate(update: object, context: ContextTypes.DEFAULT_TYPE)
 
     if user is not None:
         logger.info("Rejected update from unauthorised user %s", user.id)
-        if update.callback_query is not None:
-            await update.callback_query.answer(messages.unauthorized(), show_alert=True)
-        elif update.message is not None:
-            await update.message.reply_text(messages.unauthorized(), parse_mode="HTML")
+        with using(None):
+            if update.callback_query is not None:
+                await update.callback_query.answer(messages.unauthorized(), show_alert=True)
+            elif update.message is not None:
+                await update.message.reply_text(messages.unauthorized(), parse_mode="HTML")
     raise ApplicationHandlerStop

@@ -192,11 +192,11 @@ async def show_details_menu(
         return
     parcel = await context.bot_data["parcel_repo"].get_for_user(tracking_number, user_id=user.id)
     if parcel is None:
-        await query.edit_message_text(messages.parcel_not_found(tracking_number), parse_mode="HTML")
+        await messages.safe_edit_text(query, messages.parcel_not_found(tracking_number))
         return
-    await query.edit_message_text(
+    await messages.safe_edit_text(
+        query,
         messages.details_menu(parcel),
-        parse_mode="HTML",
         reply_markup=details_keyboard(tracking_number),
     )
 
@@ -207,9 +207,14 @@ async def ask_detail(
     query = update.callback_query
     if query is None or field not in DETAIL_FIELDS:
         return
-    set_pending(context, "detail", tn=tracking_number, field=field)
-    await query.edit_message_text(
-        messages.ask_detail_value(_field_label(field), tracking_number), parse_mode="HTML"
+    chat = getattr(getattr(query, "message", None), "chat", None)
+    if chat is not None and getattr(chat, "type", ChatType.PRIVATE) != ChatType.PRIVATE:
+        await messages.safe_edit_text(query, messages.private_chat_only())
+        return
+    chat_id = getattr(chat, "id", None)
+    set_pending(context, "detail", chat_id=chat_id, tn=tracking_number, field=field)
+    await messages.safe_edit_text(
+        query, messages.ask_detail_value(_field_label(field), tracking_number)
     )
 
 
@@ -239,6 +244,9 @@ async def consume_detail(
     from parcel_tracker.bot.keyboards import parcel_actions_keyboard  # noqa: PLC0415
 
     parcel = await repo.get_for_user(tracking_number, user_id=user_id)
+    if parcel is None:
+        await reply_to.reply_text(messages.parcel_not_found(tracking_number), parse_mode="HTML")
+        return
     await reply_to.reply_text(
         messages.detail_saved(_field_label(field)) + "\n\n" + messages.parcel_detail_card(parcel),
         parse_mode="HTML",
@@ -259,8 +267,8 @@ async def toggle_seller_mode(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await settings.set_seller_mode(user.id, enabled)
     from parcel_tracker.bot.keyboards import settings_submenu  # noqa: PLC0415
 
-    await query.edit_message_text(
+    await messages.safe_edit_text(
+        query,
         messages.seller_mode_changed(enabled),
-        parse_mode="HTML",
         reply_markup=settings_submenu(seller_mode=enabled),
     )

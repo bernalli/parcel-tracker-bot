@@ -132,6 +132,7 @@ def users_submenu() -> InlineKeyboardMarkup:
 
 
 _PICKER_LABEL_MAX = 32
+_PICKER_PAGE_SIZE = 20
 
 
 def _picker_label(parcel: Parcel) -> str:
@@ -147,20 +148,38 @@ def parcel_picker_keyboard(
     action: str,
     *,
     extra_rows: list[list[InlineKeyboardButton]] | None = None,
+    page: int = 0,
+    page_action: str | None = None,
 ) -> InlineKeyboardMarkup:
     """Keyboard for picking a parcel (label = name or code), with given action prefix.
 
-    ``extra_rows`` are appended as footer rows below the parcel list (e.g. a
-    'Refresh all' action and a back row on the My-parcels view).
+    Paginated at ``_PICKER_PAGE_SIZE`` items so large accounts never hit
+    Telegram's 100-button inline-keyboard limit. ``extra_rows`` are appended as
+    footer rows below the parcel list.
     """
+    total_pages = max(1, -(-len(parcels) // _PICKER_PAGE_SIZE))
+    current = max(0, min(page, total_pages - 1))
+    window = parcels[current * _PICKER_PAGE_SIZE : (current + 1) * _PICKER_PAGE_SIZE]
     rows = [
         [
             InlineKeyboardButton(
                 _picker_label(p), callback_data=f"parcel:{action}:{p.tracking_number}"
             )
         ]
-        for p in parcels
+        for p in window
     ]
+    if total_pages > 1 and page_action:
+        nav_row: list[InlineKeyboardButton] = []
+        if current > 0:
+            nav_row.append(InlineKeyboardButton("◀️", callback_data=f"{page_action}:{current - 1}"))
+        nav_row.append(
+            InlineKeyboardButton(
+                f"{current + 1}/{total_pages}", callback_data=f"{page_action}:{current}"
+            )
+        )
+        if current + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton("▶️", callback_data=f"{page_action}:{current + 1}"))
+        rows.append(nav_row)
     if not rows:
         rows = [[InlineKeyboardButton(_("(no parcels)"), callback_data="nav:main")]]
     if extra_rows:

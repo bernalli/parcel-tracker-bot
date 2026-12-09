@@ -156,3 +156,50 @@ async def test_parcel_open_idor_different_user_not_served() -> None:
     text_sent = q.edit_message_text.await_args.args[0]
     assert "not found" in text_sent.lower()  # not-found message was shown
     assert "Status:" not in text_sent  # detail card always has this; not_found never does
+
+
+@pytest.mark.asyncio
+async def test_confirm_no_enforces_active_limit_on_inactive_parcel() -> None:
+    repo = AsyncMock()
+    repo.get_for_user = AsyncMock(
+        return_value=Parcel(tracking_number="TN1", user_id=10, is_active=False)
+    )
+    repo.count_active_for_user = AsyncMock(return_value=50)
+    repo.set_disputed = AsyncMock()
+    repo.reactivate = AsyncMock()
+    q = _query("confirm:no:TN1")
+    update = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=10))
+    context = SimpleNamespace(
+        bot_data={"parcel_repo": repo, "config": SimpleNamespace(max_active_shipments=50)},
+        user_data={},
+    )
+    await callbacks.handle_callback(update, context)
+    repo.reactivate.assert_not_awaited()
+    repo.set_disputed.assert_not_awaited()
+    assert "50" in q.edit_message_text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_parcel_rename_refused_in_group_chat() -> None:
+    q = _query("parcel:rename:TN123")
+    q.message = SimpleNamespace(chat=SimpleNamespace(id=-1001, type="group"))
+    update = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=10))
+    context = SimpleNamespace(bot_data={}, user_data={})
+    await callbacks.handle_callback(update, context)
+    assert "pending" not in context.user_data
+    assert "private" in q.edit_message_text.await_args.args[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_nav_parcels_supports_page_callback() -> None:
+    parcels = [Parcel(tracking_number=f"TN{i:02d}", user_id=10) for i in range(25)]
+    repo = AsyncMock()
+    repo.list_active_for_user = AsyncMock(return_value=parcels)
+    q = _query("nav:parcels:1")
+    update = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=10))
+    context = SimpleNamespace(bot_data={"parcel_repo": repo}, user_data={})
+    await callbacks.handle_callback(update, context)
+    markup = q.edit_message_text.await_args.kwargs["reply_markup"]
+    all_cb = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+    assert "parcel:open:TN20" in all_cb
+    assert "nav:parcels:0" in all_cb

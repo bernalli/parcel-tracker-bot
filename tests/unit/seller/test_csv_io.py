@@ -161,7 +161,7 @@ async def test_import_counts_in_file_duplicates_and_preserves_quotes(tmp_db_path
     data = (
         b"tracking_number,name,notes\n"
         b"RR123456785IT,'-A,First\n"
-        b'RR123456785IT,Dup,\n'
+        b"RR123456785IT,Dup,\n"
         b'LX987654321CN,Lamp,"Say ""hi"", please"\n'
     )
     report = await import_csv(repo, user_id=1, data=data, max_active=10)
