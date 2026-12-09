@@ -608,7 +608,9 @@ class ParcelRepository:
             )
             await conn.execute(
                 "DELETE FROM tracking_history WHERE NOT EXISTS ("
-                "  SELECT 1 FROM parcels p WHERE p.tracking_number = tracking_history.tracking_number"
+                "  SELECT 1 FROM parcels p "
+                "  WHERE p.tracking_number = tracking_history.tracking_number "
+                "    AND (tracking_history.user_id IS NULL OR p.user_id = tracking_history.user_id)"
                 ")"
             )
             await conn.commit()

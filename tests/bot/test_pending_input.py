@@ -159,3 +159,28 @@ async def test_command_clears_pending_state() -> None:
     await _clear_pending_on_command_or_doc(update, context)  # type: ignore[arg-type]
     assert "pending" not in context.user_data
     assert "pending_chat_id" not in context.user_data
+
+
+@pytest.mark.asyncio
+async def test_pending_control_char_name_rearms_prompt() -> None:
+    repo = AsyncMock()
+    repo.rename.return_value = True
+    context = SimpleNamespace(
+        args=[],
+        bot_data={"parcel_repo": repo, "detector": None},
+        user_data={"pending": {"action": "rename", "tn": "TN1"}, "pending_chat_id": 111},
+    )
+    bad = SimpleNamespace(
+        effective_user=SimpleNamespace(id=10),
+        message=SimpleNamespace(text="\x00\n\x07", chat_id=111, reply_text=AsyncMock()),
+    )
+    await parcel_commands.handle_message(bad, context)  # type: ignore[arg-type]
+    repo.rename.assert_not_awaited()
+    assert context.user_data["pending"]["action"] == "rename"
+
+    good = SimpleNamespace(
+        effective_user=SimpleNamespace(id=10),
+        message=SimpleNamespace(text="Camera", chat_id=111, reply_text=AsyncMock()),
+    )
+    await parcel_commands.handle_message(good, context)  # type: ignore[arg-type]
+    repo.rename.assert_awaited_once_with("TN1", user_id=10, name="Camera")

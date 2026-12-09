@@ -237,11 +237,16 @@ class Track17Tracker(AbstractTracker):
                 )
             rej_code = self._rejected_error_code(inner)
             if rej_code is not None:
+                kind = (
+                    FetchError.TRANSIENT
+                    if rej_code == self._UNREGISTERED_CODE
+                    else FetchError.NOT_FOUND
+                )
                 return TrackingResult(
                     tracking_number=tracking_id,
                     found=False,
                     error=f"17track code {rej_code}",
-                    error_kind=FetchError.TRANSIENT,
+                    error_kind=kind,
                 )
             return TrackingResult(tracking_number=tracking_id, found=False)
 

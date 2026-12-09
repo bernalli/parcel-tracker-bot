@@ -89,6 +89,32 @@ async def _active_limit_reached(context: ContextTypes.DEFAULT_TYPE, user_id: int
     return limit if count >= limit else None
 
 
+async def _create_enforcing_limit(
+    context: ContextTypes.DEFAULT_TYPE, parcel: Parcel
+) -> tuple[AddOutcome, Parcel | None, int]:
+    from parcel_tracker.db.repository import ActiveLimitError, ParcelRepository  # noqa: PLC0415
+
+    repo = context.bot_data["parcel_repo"]
+    config = context.bot_data.get("config")
+    limit = int(getattr(config, "max_active_shipments", 0) or 0) if config is not None else 0
+    if limit > 0 and isinstance(repo, ParcelRepository):
+        try:
+            created = await repo.create(parcel, max_active=limit)
+        except ActiveLimitError:
+            return AddOutcome.LIMIT, None, limit
+        outcome = AddOutcome.DUPLICATE if created is None else AddOutcome.ADDED
+        return outcome, created, limit
+    pre_limit = await _active_limit_reached(context, parcel.user_id)
+    if pre_limit is not None:
+        existing = await repo.get_for_user(parcel.tracking_number, user_id=parcel.user_id)
+        if existing is not None and existing.is_active:
+            return AddOutcome.DUPLICATE, None, pre_limit
+        return AddOutcome.LIMIT, None, pre_limit
+    created = await repo.create(parcel)
+    outcome = AddOutcome.DUPLICATE if created is None else AddOutcome.ADDED
+    return outcome, created, limit
+
+
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Add a new parcel for the user. Args: tracking_number [name…] (multi-word name)."""
     user = update.effective_user
@@ -104,26 +130,17 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     name = clip_field("name", " ".join(args[1:]))
 
-    repo = context.bot_data["parcel_repo"]
-    limit = await _active_limit_reached(context, user.id)
-    if limit is not None:
-        existing = await repo.get_for_user(tracking_number, user_id=user.id)
-        if existing is not None and existing.is_active:
-            await update.message.reply_text(
-                messages.parcel_duplicate(tracking_number), parse_mode="HTML"
-            )
-            return
-        await update.message.reply_text(messages.max_active_reached(limit), parse_mode="HTML")
-        return
-
     parcel = Parcel(
         tracking_number=tracking_number,
         user_id=user.id,
         name=name,
         carrier_name=s10_operator(tracking_number),
     )
-    created = await repo.create(parcel)
-    if created is None:
+    outcome, _created, limit = await _create_enforcing_limit(context, parcel)
+    if outcome is AddOutcome.LIMIT:
+        await update.message.reply_text(messages.max_active_reached(limit), parse_mode="HTML")
+        return
+    if outcome is AddOutcome.DUPLICATE:
         await update.message.reply_text(
             messages.parcel_duplicate(tracking_number), parse_mode="HTML"
         )
@@ -323,6 +340,7 @@ async def _consume_pending_name(
     repo = context.bot_data["parcel_repo"]
     name = clip_field("name", text)
     if not name:
+        set_pending(context, "name", chat_id=getattr(reply_to, "chat_id", None), tn=pending["tn"])
         await reply_to.reply_text(messages.ask_parcel_name(), parse_mode="HTML")
         return True
     ok = await repo.rename(pending["tn"], user_id=user_id, name=name)
@@ -380,6 +398,9 @@ async def _consume_pending(update: Update, context: ContextTypes.DEFAULT_TYPE, t
             return False  # a pasted code is a new parcel, not the new name
         name = clip_field("name", text)
         if not name:
+            set_pending(
+                context, "rename", chat_id=getattr(reply_to, "chat_id", None), tn=pending["tn"]
+            )
             await reply_to.reply_text(
                 messages.prompt_rename_value(pending["tn"]), parse_mode="HTML"
             )
@@ -463,27 +484,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(messages.to_add_use(_echo(first_word)), parse_mode="HTML")
         return
     candidate, name = picked
-    repo = context.bot_data["parcel_repo"]
-    limit = await _active_limit_reached(context, update.effective_user.id)
-    if limit is not None:
-        existing = await repo.get_for_user(candidate, user_id=update.effective_user.id)
-        if existing is not None and existing.is_active:
-            await update.message.reply_text(messages.parcel_duplicate(candidate), parse_mode="HTML")
-            return
-        await update.message.reply_text(messages.max_active_reached(limit), parse_mode="HTML")
-        return
-
     name = clip_field("name", name)
     tn = candidate
-    created = await repo.create(
-        Parcel(
-            tracking_number=tn,
-            user_id=update.effective_user.id,
-            name=name,
-            carrier_name=s10_operator(tn),
-        )
+    parcel = Parcel(
+        tracking_number=tn,
+        user_id=update.effective_user.id,
+        name=name,
+        carrier_name=s10_operator(tn),
     )
-    if created is None:
+    outcome, _created, limit = await _create_enforcing_limit(context, parcel)
+    if outcome is AddOutcome.LIMIT:
+        await update.message.reply_text(messages.max_active_reached(limit), parse_mode="HTML")
+        return
+    if outcome is AddOutcome.DUPLICATE:
         await update.message.reply_text(messages.parcel_duplicate(tn), parse_mode="HTML")
         return
     from parcel_tracker.bot.keyboards import name_prompt_keyboard, undo_keyboard  # noqa: PLC0415

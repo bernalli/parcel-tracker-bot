@@ -33,6 +33,8 @@ FIELD_LIMITS: dict[str, int] = {
 }
 # Free-text seller fields editable from the dashboard (tags are handled apart).
 DETAIL_FIELDS_WEB: tuple[str, ...] = ("name", "order_ref", "recipient", "destination", "notes")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_NOTES_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
 MAX_TAGS = 10
 TAG_MAX_LEN = 24
 
@@ -326,10 +328,14 @@ def parse_bulk_codes(text: str, detector: _DetectorLike | None) -> list[tuple[st
 
 
 def clip_field(name: str, value: str | None) -> str | None:
-    """Trim a metadata value to its limit; empty becomes None."""
+    """Trim a metadata value to its limit; empty or control-only becomes None."""
     if value is None:
         return None
-    cleaned = " ".join(value.split()) if name != "notes" else value.strip()
+    if name == "notes":
+        normalised = value.replace("\r\n", "\n").replace("\r", "\n")
+        cleaned = _NOTES_CTRL_RE.sub("", normalised).strip()
+    else:
+        cleaned = " ".join(_CTRL_RE.sub(" ", value).split())
     if not cleaned:
         return None
     return cleaned[: FIELD_LIMITS[name]]

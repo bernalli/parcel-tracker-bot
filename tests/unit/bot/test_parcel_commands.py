@@ -223,3 +223,35 @@ async def test_events_formats_timestamps() -> None:
     text = reply.await_args.args[0]
     assert "06/06/2026 22:41" in text
     assert "2026-06-06T22:41" not in text
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cmd_add_respects_active_limit_atomically(tmp_path) -> None:
+    import asyncio
+
+    from parcel_tracker.db.migrations import init_schema
+    from parcel_tracker.db.repository import ParcelRepository
+
+    db = str(tmp_path / "bot.db")
+    await init_schema(db)
+    repo = ParcelRepository(db)
+    cfg = SimpleNamespace(max_active_shipments=1)
+
+    def _ctx(args: list[str]) -> SimpleNamespace:
+        return SimpleNamespace(
+            args=args,
+            bot_data={"parcel_repo": repo, "config": cfg, "detector": None},
+            user_data={},
+        )
+
+    def _upd() -> SimpleNamespace:
+        return SimpleNamespace(
+            effective_user=SimpleNamespace(id=10),
+            message=SimpleNamespace(chat_id=10, reply_text=AsyncMock()),
+        )
+
+    await asyncio.gather(
+        parcel_commands.cmd_add(_upd(), _ctx(["TN1111111", "One"])),  # type: ignore[arg-type]
+        parcel_commands.cmd_add(_upd(), _ctx(["TN2222222", "Two"])),  # type: ignore[arg-type]
+    )
+    assert await repo.count_active_for_user(user_id=10) == 1

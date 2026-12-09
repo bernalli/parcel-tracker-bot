@@ -109,3 +109,24 @@ async def test_cached_registered_code_skips_register_and_recovers_if_rejected(
     assert res.found is True
     assert reg2.call_count == 1
     assert status2.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_per_item_rejected_error_classifies_as_not_found() -> None:
+    from parcel_tracker.core.tracker_base import FetchError
+
+    tracker = Track17Tracker(api_key="fake_test_key")
+    rejected_payload = {
+        "code": 0,
+        "data": {
+            "accepted": [],
+            "rejected": [{"number": "ABC123456", "error": {"code": -18019909}}],
+        },
+    }
+    async with respx.mock(base_url="https://api.17track.net") as mock:
+        mock.post("/track/v2.2/register").respond(200, json={"code": 0})
+        mock.post("/track/v2.2/gettrackinfo").respond(200, json=rejected_payload)
+        res = await tracker.fetch("ABC123456")
+
+    assert res.found is False
+    assert res.error_kind is FetchError.NOT_FOUND

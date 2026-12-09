@@ -85,3 +85,26 @@ async def test_erasure_and_delete_clean_tracker_health_and_prevent_cooldown_orph
     # delete_for_user on OTHER's remaining parcel also cleans SHARED_CODE from tracker_health.
     assert await repo.delete_for_user("SHARED_CODE", user_id=OTHER) is True
     assert await health.get_state("dhl", "SHARED_CODE") is None
+
+    # Orphan tracking_history owned by deleted/purged user must be removed even if shared code exists elsewhere.
+    await repo.create(Parcel(tracking_number="ORPHAN_SHARED", user_id=VICTIM))
+    await repo.create(Parcel(tracking_number="ORPHAN_SHARED", user_id=OTHER))
+    async with get_connection(db) as conn:
+        await conn.execute(
+            "INSERT INTO tracking_history (tracking_number, user_id, event_time, event_description) "
+            "VALUES ('ORPHAN_SHARED', ?, '2026-01-01', 'Victim scan')",
+            (VICTIM,),
+        )
+        await conn.execute(
+            "INSERT INTO tracking_history (tracking_number, user_id, event_time, event_description) "
+            "VALUES ('ORPHAN_SHARED', ?, '2026-01-02', 'Other scan')",
+            (OTHER,),
+        )
+        await conn.execute(
+            "DELETE FROM parcels WHERE user_id = ? AND tracking_number = 'ORPHAN_SHARED'",
+            (VICTIM,),
+        )
+        await conn.commit()
+    await repo.purge_inactive_older_than(days=1)
+    assert await repo.get_history("ORPHAN_SHARED", user_id=VICTIM) == []
+    assert len(await repo.get_history("ORPHAN_SHARED", user_id=OTHER)) == 1
