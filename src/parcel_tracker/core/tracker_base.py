@@ -84,6 +84,7 @@ class AbstractTracker(ABC):
     """
 
     name: ClassVar[str] = ""
+    backend_name: ClassVar[str | None] = None
     priority: ClassVar[int] = 0
     country_codes: ClassVar[list[str]] = []
     tracking_id_patterns: ClassVar[list[re.Pattern[str]]] = []

@@ -124,15 +124,23 @@ def _norm_header(value: str) -> str:
 # (CSV injection, CWE-1236). Export prefixes such cells with an apostrophe, which
 # makes spreadsheets read them as text; import removes exactly one apostrophe
 # again, so an exported file round-trips unchanged.
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+_LEADING_FORMULA_WHITESPACE = " \t\r\n"
+
+
+def _is_formula_like(value: str) -> bool:
+    stripped = value.lstrip("'")
+    if stripped.startswith(("\t", "\r", "\n")):
+        return True
+    return stripped.lstrip(_LEADING_FORMULA_WHITESPACE).startswith(("=", "+", "-", "@"))
 
 
 def _escape_cell(value: str) -> str:
-    return "'" + value if value.lstrip("'").startswith(_FORMULA_PREFIXES) else value
+    return "'" + value if _is_formula_like(value) else value
 
 
 def _unescape_cell(value: str) -> str:
-    if value.startswith("'") and value.lstrip("'").startswith(_FORMULA_PREFIXES):
+    if value.startswith("'") and _is_formula_like(value):
         return value[1:]
     return value
 
@@ -170,6 +178,7 @@ def export_csv(parcels: Iterable[Parcel]) -> str:
 class ParsedCsv:
     rows: list[tuple[int, ShipmentInput]] = field(default_factory=list)
     errors: list[tuple[int, str]] = field(default_factory=list)
+    in_file_duplicates: int = 0
     truncated: bool = False
 
 
@@ -188,12 +197,18 @@ def _decode(data: bytes) -> str:
     raise CsvImportError("unsupported encoding")  # pragma: no cover — cp1252 decodes all bytes
 
 
-def _dialect(text: str) -> type[csv.Dialect] | csv.Dialect:
+def _dialect(text: str) -> type[csv.Dialect]:
     sample = text[:4096]
     try:
-        return csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        delimiter = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
     except csv.Error:
         return csv.excel
+
+    class _DetectedDialect(csv.excel):
+        pass
+
+    _DetectedDialect.delimiter = delimiter
+    return _DetectedDialect
 
 
 def parse_csv(data: bytes) -> ParsedCsv:
@@ -226,6 +241,8 @@ def parse_csv(data: bytes) -> ParsedCsv:
             continue
         row, error = _row_input(columns, cells, seen)
         if error is not None:
+            if error == "duplicate in file":
+                result.in_file_duplicates += 1
             result.errors.append((line_no, error))
         elif row is not None:
             result.rows.append((line_no, row))
@@ -275,7 +292,11 @@ async def import_csv(
 ) -> ImportReport:
     """Parse and store every row; raises CsvImportError for unreadable files."""
     parsed = parse_csv(data)
-    report = ImportReport(invalid=len(parsed.errors), truncated=parsed.truncated)
+    report = ImportReport(
+        duplicates=parsed.in_file_duplicates,
+        invalid=len(parsed.errors) - parsed.in_file_duplicates,
+        truncated=parsed.truncated,
+    )
     report.errors.extend(parsed.errors)
     for line_no, row in parsed.rows:
         outcome, _parcel = await add_shipment(

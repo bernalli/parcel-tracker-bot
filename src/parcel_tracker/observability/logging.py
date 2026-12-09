@@ -43,21 +43,72 @@ def _log_with_kwargs(
 
 
 # Tracking-code shape: 8-40 upper-case letters/digits with at least 3 digits
-# (UPU S10, UPS 1Z…, numeric AWBs). Matches the bot's own acceptance heuristic.
-_TRACKING_LIKE = re.compile(r"\b(?=(?:[A-Z]*\d){3})[A-Z0-9]{8,40}\b")
+# (UPU S10, UPS 1Z…, numeric AWBs). Uses alphanumeric boundaries so tokens next
+# to underscores are still redacted while lowercase words stay untouched.
+_TRACKING_LIKE = re.compile(r"(?<![A-Za-z0-9])(?=(?:[A-Z]*\d){3})[A-Z0-9]{8,40}(?![A-Za-z0-9])")
+
+_STANDARD_LOG_ATTRS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {
+    "message",
+    "asctime",
+    "exc_text",
+    "stack_info",
+}
+
+
+def _bool_flag(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _redact_text(text: str, *, full: bool) -> str:
+    if full:
+        return text
+    return _TRACKING_LIKE.sub(lambda m: _hash_with_flag(m.group(0), full=full), text)
+
+
+def _redact_value(value: Any, *, full: bool) -> Any:
+    if isinstance(value, str):
+        return _redact_text(value, full=full)
+    if isinstance(value, dict):
+        return {k: _redact_value(v, full=full) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v, full=full) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(v, full=full) for v in value)
+    return value
 
 
 class TrackingIdRedactor(logging.Filter):
     """Replace tracking-code-like tokens in every record with their hash.
 
-    Applied on the root handler so it covers every call site, the ``extra``
-    ``tracking_id`` field, and messages built from exceptions (httpx errors
-    embed the request URL, query string included). Disabled when
-    ``LOG_FULL_TRACKING_ID=true``.
+    Applied on the root handler so it covers every call site, structured
+    ``structlog`` event dicts, ``extra`` fields, and messages built from
+    exceptions (httpx errors embed the request URL, query string included).
+    Disabled when ``LOG_FULL_TRACKING_ID=true`` (or ``1``/``yes``/``on``).
     """
 
+    def __init__(self, *, log_full_tracking_id: bool | None = None) -> None:
+        super().__init__()
+        self._log_full = log_full_tracking_id
+
+    def _is_full(self) -> bool:
+        if self._log_full is not None:
+            return self._log_full
+        return _bool_flag(os.getenv("LOG_FULL_TRACKING_ID"))
+
     def filter(self, record: logging.LogRecord) -> bool:
-        if os.getenv("LOG_FULL_TRACKING_ID", "false").lower() == "true":
+        full = self._is_full()
+        if full:
+            return True
+        for key in list(record.__dict__):
+            if key in _STANDARD_LOG_ATTRS:
+                continue
+            val = record.__dict__[key]
+            if key in ("tracking_id", "tracking_number") and isinstance(val, str):
+                record.__dict__[key] = _hash_with_flag(val, full=False)
+            elif isinstance(val, (str, dict, list, tuple)):
+                record.__dict__[key] = _redact_value(val, full=False)
+        if isinstance(record.msg, dict):
+            record.msg = _redact_value(record.msg, full=False)
             return True
         try:
             message = record.getMessage()
@@ -69,21 +120,24 @@ class TrackingIdRedactor(logging.Filter):
             message += "\n" + logging.Formatter().formatException(record.exc_info)
             record.exc_info = None
             record.exc_text = None
-        record.msg = _TRACKING_LIKE.sub(lambda m: hash_tracking_id(m.group(0)), message)
+        record.msg = _redact_text(message, full=False)
         record.args = None
-        tid = getattr(record, "tracking_id", None)
-        if isinstance(tid, str):
-            record.tracking_id = hash_tracking_id(tid)
         return True
 
 
-def configure_logging(*, log_level: str = "INFO", log_format: str = "json") -> None:
+def configure_logging(
+    *,
+    log_level: str = "INFO",
+    log_format: str = "json",
+    log_full_tracking_id: bool | None = None,
+) -> None:
     """
     Configure structlog to intercept stdlib logging.
 
     Args:
         log_level: Standard log level name (DEBUG/INFO/WARNING/ERROR).
         log_format: 'json' for Docker/production or 'console' for dev (colored if TTY).
+        log_full_tracking_id: Optional override for LOG_FULL_TRACKING_ID env var.
     """
     # Patch stdlib Logger so foreign callers can pass kwargs (forwarded as `extra`).
     logging.Logger._log = _log_with_kwargs  # type: ignore[assignment,method-assign]
@@ -117,7 +171,7 @@ def configure_logging(*, log_level: str = "INFO", log_format: str = "json") -> N
     )
 
     handler = logging.StreamHandler(sys.stderr)
-    handler.addFilter(TrackingIdRedactor())
+    handler.addFilter(TrackingIdRedactor(log_full_tracking_id=log_full_tracking_id))
     handler.setFormatter(
         structlog.stdlib.ProcessorFormatter(
             foreign_pre_chain=shared_processors,
@@ -136,12 +190,16 @@ def configure_logging(*, log_level: str = "INFO", log_format: str = "json") -> N
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+def _hash_with_flag(tracking_id: str, *, full: bool) -> str:
+    if full:
+        return tracking_id
+    return hashlib.sha256(tracking_id.encode("utf-8")).hexdigest()[:12]
+
+
 def hash_tracking_id(tracking_id: str) -> str:
     """Hash a tracking ID for privacy in structured logs.
 
     Returns SHA-256 truncated to 12 hex chars by default.
-    Returns the raw tracking_id if env LOG_FULL_TRACKING_ID is 'true'.
+    Returns the raw tracking_id if env LOG_FULL_TRACKING_ID is enabled.
     """
-    if os.getenv("LOG_FULL_TRACKING_ID", "false").lower() == "true":
-        return tracking_id
-    return hashlib.sha256(tracking_id.encode("utf-8")).hexdigest()[:12]
+    return _hash_with_flag(tracking_id, full=_bool_flag(os.getenv("LOG_FULL_TRACKING_ID")))

@@ -54,10 +54,11 @@ class TrackerRegistry:
         loaded = 0
         # Recursive scan to support locale-organized overlays (e.g. plugins/it/*.py).
         for py_file in sorted(directory.rglob("*.py")):
-            if py_file.name.startswith("_"):
+            rel = py_file.relative_to(directory)
+            if any(part.startswith("_") for part in rel.parts):
                 continue
 
-            module_name = f"_parcel_plugin_{py_file.stem}"
+            module_name = "_parcel_plugin_" + "_".join(rel.with_suffix("").parts)
             spec = importlib.util.spec_from_file_location(module_name, py_file)
             if spec is None or spec.loader is None:
                 logger.warning("Could not load plugin file: %s", py_file)

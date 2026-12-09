@@ -156,3 +156,38 @@ def test_get_by_name_returns_none_for_unknown() -> None:
     """get_by_name returns None for an unregistered tracker."""
     registry = TrackerRegistry()
     assert registry.get_by_name("nonexistent") is None
+
+
+def test_load_from_directory_subdirs_unique_module_names_and_underscore_dirs(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    for sub, pname in (("de", "gls_de"), ("it", "gls_it"), ("_disabled", "ignored")):
+        d = tmp_path / sub
+        d.mkdir()
+        (d / "gls.py").write_text(
+            textwrap.dedent(
+                f"""
+                import re
+                from parcel_tracker.core.tracker_base import AbstractTracker, TrackingResult
+
+                class Tracker(AbstractTracker):
+                    name = "{pname}"
+                    priority = 10
+                    tracking_id_patterns = [re.compile(r"^{pname.upper()}\\d+$")]
+
+                    async def fetch(self, tracking_id: str) -> TrackingResult:
+                        return TrackingResult(tracking_number=tracking_id, found=False)
+                """
+            )
+        )
+
+    registry = TrackerRegistry()
+    count = registry.load_from_directory(tmp_path)
+    assert count == 2
+    assert registry.get_by_name("gls_de") is not None
+    assert registry.get_by_name("gls_it") is not None
+    assert registry.get_by_name("ignored") is None
+    assert "_parcel_plugin_de_gls" in sys.modules
+    assert "_parcel_plugin_it_gls" in sys.modules

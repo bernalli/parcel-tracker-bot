@@ -341,3 +341,79 @@ def test_geocoder_state_codes(tmp_path) -> None:
     assert g.geocode("Berlin, DE") == (52.5, 13.4)
     assert g.geocode("SACRAMENTO, CA") == (38.6, -121.5)
     assert g.geocode("Toronto, OH, US") == (40.5, -80.6)
+
+
+async def test_concurrent_health_record_failure_preserves_counts(tmp_path) -> None:
+    import asyncio
+
+    env = await _env(tmp_path)
+    # Seed an old failure outside the 30m aggregate window.
+    await env.health.repo.record_failure("fake", "")
+    async with __import__("aiosqlite").connect(env.db) as conn:
+        await conn.execute(
+            "UPDATE tracker_health SET last_failure_at = '2026-01-01 00:00:00' WHERE tracker_id = 'fake'"
+        )
+        await conn.commit()
+
+    await asyncio.gather(*(env.health.record_failure("fake", f"FAKE{i}") for i in range(6)))
+    state = await env.health.repo.get_state("fake", "")
+    assert state is not None
+    assert state.consecutive_failures == 6
+
+
+async def test_track17_backed_trackers_dedup_and_share_quarantine(tmp_path) -> None:
+    from parcel_tracker.core.scheduler import _fetch_first
+    from parcel_tracker.trackers.china_post import ChinaPostTracker
+    from parcel_tracker.trackers.ems import EmsTracker
+    from parcel_tracker.trackers.track17 import Track17Tracker
+
+    env = await _env(tmp_path)
+    calls = 0
+
+    class _CountingTrack17(Track17Tracker):
+        async def fetch(self, tracking_id: str) -> TrackingResult:
+            nonlocal calls
+            calls += 1
+            return TrackingResult(tracking_number=tracking_id, found=False)
+
+    t17 = _CountingTrack17(api_key="test")
+    matches: list[AbstractTracker] = [
+        ChinaPostTracker(track17=t17),
+        EmsTracker(track17=t17),
+        t17,
+    ]
+    res, attempted = await _fetch_first(
+        matches,
+        "EA123456789CN",
+        health=env.health,
+        rate_limiter=env.ctx.bot_data["rate_limiter"],
+    )
+    assert res is None and attempted is True
+    assert calls == 1  # deduplicated across ChinaPost, EMS, Track17
+
+    # Quarantining "track17" skips Track17-backed trackers too.
+    await env.health.repo.set_quarantine("track17", "", datetime.now(UTC) + timedelta(hours=1))
+    res2, attempted2 = await _fetch_first(
+        matches,
+        "EA123456789CN",
+        health=env.health,
+        rate_limiter=env.ctx.bot_data["rate_limiter"],
+    )
+    assert res2 is None and attempted2 is False
+    assert calls == 1
+
+
+async def test_leaving_delivered_clears_delivered_at_and_disputed(tmp_path) -> None:
+    env = await _env(tmp_path)
+    await env.repo.create(Parcel(tracking_number="FAKE1", user_id=1))
+    await env.repo.update_status("FAKE1", ShipmentStatus.DELIVERED, user_id=1)
+    await env.repo.set_delivered("FAKE1", NOW - timedelta(days=2), user_id=1)
+    await env.repo.set_disputed("FAKE1", True, user_id=1)
+
+    env.tracker.results["FAKE1"] = _found("FAKE1", ShipmentStatus.RETURNED, "Returned to sender")
+    await check_updates(env.ctx)
+    parcel = await env.repo.get_for_user("FAKE1", user_id=1)
+    assert parcel is not None
+    assert parcel.status is ShipmentStatus.RETURNED
+    assert parcel.delivered_at is None
+    assert parcel.delivery_disputed is False

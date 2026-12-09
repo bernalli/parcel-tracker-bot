@@ -287,9 +287,20 @@ class ParcelRepository:
     ) -> None:
         async with get_connection(self._db_path) as conn:
             await conn.execute(
-                "UPDATE parcels SET status = ?, updated_at = CURRENT_TIMESTAMP "
+                "UPDATE parcels SET status = ?, "
+                "delivered_at = CASE WHEN ? != ? THEN NULL ELSE delivered_at END, "
+                "delivery_disputed = CASE WHEN ? != ? THEN 0 ELSE delivery_disputed END, "
+                "updated_at = CURRENT_TIMESTAMP "
                 "WHERE tracking_number = ? AND (user_id = ? OR ? IS NULL)",
-                (status.value, tracking_number, *_owner_params(user_id)),
+                (
+                    status.value,
+                    status.value,
+                    ShipmentStatus.DELIVERED.value,
+                    status.value,
+                    ShipmentStatus.DELIVERED.value,
+                    tracking_number,
+                    *_owner_params(user_id),
+                ),
             )
             await conn.commit()
 

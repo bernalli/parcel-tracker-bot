@@ -330,7 +330,11 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 def main() -> None:
     config = Config.from_env()
 
-    configure_logging(log_level=config.log_level, log_format=config.log_format)
+    configure_logging(
+        log_level=config.log_level,
+        log_format=config.log_format,
+        log_full_tracking_id=config.log_full_tracking_id,
+    )
     start_metrics_exporter(
         ExporterConfig(
             enabled=config.metrics_enabled,
