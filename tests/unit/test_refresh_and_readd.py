@@ -25,7 +25,7 @@ async def test_refresh_guard_is_per_user(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setitem(callbacks.__dict__, "check_parcel_now", slow_check)
     repo = AsyncMock()
-    repo.get_for_user.return_value = None
+    repo.get_for_user.return_value = Parcel(tracking_number="RR123456789DE", user_id=2002)
 
     def _upd(uid: int) -> SimpleNamespace:
         return SimpleNamespace(

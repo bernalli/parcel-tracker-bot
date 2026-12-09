@@ -915,6 +915,16 @@ async def _record_backend_outcome(
         await _record_failure_and_gauge(health, backend, tracking_number)
 
 
+def _tracker_backend(tracker: AbstractTracker) -> str:
+    raw = getattr(tracker, "backend_name", None)
+    return raw if isinstance(raw, str) and raw else tracker.name
+
+
+def _tracker_configured(tracker: AbstractTracker) -> bool:
+    val = getattr(tracker, "is_configured", True)
+    return val if isinstance(val, bool) else True
+
+
 async def _fetch_first(
     matches: list[AbstractTracker],
     tracking_number: str,
@@ -926,10 +936,10 @@ async def _fetch_first(
     final_result: TrackingResult | None = None
     attempted = False
     tried_backends: set[str] = set()
-    configured = [t for t in matches if getattr(t, "is_configured", True)]
+    configured = [t for t in matches if _tracker_configured(t)]
 
     for tracker in configured:
-        backend = getattr(tracker, "backend_name", None) or tracker.name
+        backend = _tracker_backend(tracker)
         if backend in tried_backends:
             continue
         if await _is_quarantined_for(health, tracker.name, backend, tracking_number):
@@ -1053,9 +1063,7 @@ async def _check_one_unlocked(  # noqa: PLR0913, C901
 
     Batch callers (asyncio.gather) ignore the return value — backward compatible.
     """
-    matches = [
-        t for t in detector.detect(parcel.tracking_number) if getattr(t, "is_configured", True)
-    ]
+    matches = [t for t in detector.detect(parcel.tracking_number) if _tracker_configured(t)]
     if not matches:
         logger.debug("No configured tracker matches for %s", parcel.tracking_number)
         await parcel_repo.set_last_check_at(parcel.tracking_number, now(), user_id=user_id)
