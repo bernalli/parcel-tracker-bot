@@ -7,7 +7,9 @@ import logging
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
+from parcel_tracker.bot import messages
 from parcel_tracker.bot.formatting import status_label
+from parcel_tracker.bot.pending import clear_pending
 from parcel_tracker.db.models import ShipmentStatus
 from parcel_tracker.i18n import _
 from parcel_tracker.notifier.preferences import is_default_on
@@ -115,6 +117,7 @@ async def on_notify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     if not query.data.startswith("notify:"):
         return
+    clear_pending(context)
 
     status_value = query.data.split(":", 1)[1]
     if query.from_user is None:
@@ -140,8 +143,4 @@ async def on_notify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     prefs: dict[str, bool] = await repo.get_all_prefs(user_id)
     keyboard = _build_keyboard(prefs)
-    await query.edit_message_text(
-        _menu_text(),
-        parse_mode="HTML",
-        reply_markup=keyboard,
-    )
+    await messages.safe_edit_text(query, _menu_text(), reply_markup=keyboard)

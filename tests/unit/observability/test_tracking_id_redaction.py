@@ -43,3 +43,20 @@ def test_ordinary_words_untouched(capture: io.StringIO, monkeypatch: pytest.Monk
     monkeypatch.setenv("LOG_FULL_TRACKING_ID", "false")
     logging.getLogger("parcel_tracker.test").warning("HTTP 503 from DHL after 30s")
     assert "HTTP 503 from DHL after 30s" in capture.getvalue()
+
+
+def test_structlog_dict_and_extra_tracking_number_redacted(
+    capture: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import structlog
+
+    monkeypatch.setenv("LOG_FULL_TRACKING_ID", "false")
+    s_log = structlog.get_logger("parcel_tracker.struct")
+    s_log.warning("fetch failed", tracking_number=CODE, msg=f"parcel_{CODE}")
+    raw = capture.getvalue().strip().splitlines()[-1]
+    parsed = json.loads(raw)
+    assert CODE not in raw
+    assert parsed["tracking_number"] == obs.hash_tracking_id(CODE)
+    assert parsed["msg"] == f"parcel_{obs.hash_tracking_id(CODE)}"

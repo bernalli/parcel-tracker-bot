@@ -85,3 +85,5 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: sbom.spdx.json
+          prerelease: ${{ contains(github.ref, '-rc.') }}
+          make_latest: ${{ contains(github.ref, '-rc.') && 'false' || 'true' }}

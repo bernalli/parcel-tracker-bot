@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
 from parcel_tracker.maps.location_hint import extract_location_hint
@@ -32,8 +32,8 @@ def parse_event_dt(raw: str | None) -> datetime | None:
     text = raw.strip()
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
-    except ValueError:
+        return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt
+    except (ValueError, OverflowError):
         pass
     for fmt in _DOT_FORMATS:
         try:

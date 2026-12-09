@@ -75,9 +75,12 @@ async def test_api_tokens(tmp_db_path) -> None:
 
 
 async def test_api_token_cap(tmp_db_path) -> None:
+    import asyncio
+
     web = await _web(tmp_db_path)
-    for i in range(20):
-        assert await web.create_api_token(7, f"t{i}") is not None
+    results = await asyncio.gather(*(web.create_api_token(7, f"t{i}") for i in range(30)))
+    created = [r for r in results if r is not None]
+    assert len(created) == 20
     assert await web.create_api_token(7, "one too many") is None
 
 

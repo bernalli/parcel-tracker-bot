@@ -98,3 +98,17 @@ def test_name_prompt_keyboard_with_undo() -> None:
         "parcel:skipname:TN12345678",
         "confirm:undo:TN12345678",
     ]
+
+
+def test_picker_keyboard_paginates_when_more_than_page_size() -> None:
+    parcels = [Parcel(tracking_number=f"TN{i:02d}", user_id=1) for i in range(25)]
+    kb0 = parcel_picker_keyboard(parcels, "open", page=0, page_action="nav:parcels")
+    cb0 = [b.callback_data for row in kb0.inline_keyboard for b in row]
+    assert "parcel:open:TN00" in cb0
+    assert "parcel:open:TN20" not in cb0
+    assert "nav:parcels:1" in cb0
+
+    kb1 = parcel_picker_keyboard(parcels, "open", page=1, page_action="nav:parcels")
+    cb1 = [b.callback_data for row in kb1.inline_keyboard for b in row]
+    assert "parcel:open:TN20" in cb1
+    assert "nav:parcels:0" in cb1

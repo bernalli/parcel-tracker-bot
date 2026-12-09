@@ -54,7 +54,7 @@ def _haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
         math.sin((lat2 - lat1) / 2) ** 2
         + math.cos(lat1) * math.cos(lat2) * math.sin((lng2 - lng1) / 2) ** 2
     )
-    return 2 * _EARTH_RADIUS_KM * math.asin(math.sqrt(h))
+    return 2 * _EARTH_RADIUS_KM * math.asin(math.sqrt(min(1.0, max(0.0, h))))
 
 
 def _densify(
@@ -82,7 +82,12 @@ def _densify(
                     ka = math.sin((1 - t) * omega) / math.sin(omega)
                     kb = math.sin(t * omega) / math.sin(omega)
                     x, y, z = ka * ax + kb * bx, ka * ay + kb * by, ka * az + kb * bz
-                    out.append((math.degrees(math.asin(z)), math.degrees(math.atan2(y, x))))
+                    out.append(
+                        (
+                            math.degrees(math.asin(max(-1.0, min(1.0, z)))),
+                            math.degrees(math.atan2(y, x)),
+                        )
+                    )
         out.append(end)
     return out
 

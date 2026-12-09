@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -73,25 +74,35 @@ class HealthManager:
             thresholds, AGGREGATE_FAILURE_MULTIPLIER
         )
         self.aggregate_window = aggregate_window
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _lock(self, tracker_id: str) -> asyncio.Lock:
+        lock = self._locks.get(tracker_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[tracker_id] = lock
+        return lock
 
     async def record_success(self, tracker_id: str, tracking_id: str = "") -> None:
-        await self.repo.record_success(tracker_id, tracking_id)
-        if tracking_id:
-            await self.repo.record_success(tracker_id, "")
+        async with self._lock(tracker_id):
+            await self.repo.record_success(tracker_id, tracking_id)
+            if tracking_id:
+                await self.repo.record_success(tracker_id, "")
 
     async def record_failure(self, tracker_id: str, tracking_id: str = "") -> None:
-        if not tracking_id:
-            await self._record_failure_at(tracker_id, "", self.thresholds)
-            return
-        await self._record_failure_at(tracker_id, tracking_id, self.thresholds)
-        aggregate = await self.repo.get_state(tracker_id, "")
-        if (
-            aggregate is not None
-            and aggregate.last_failure_at is not None
-            and datetime.now(UTC) - aggregate.last_failure_at > self.aggregate_window
-        ):
-            await self.repo.reset_consecutive(tracker_id, "")
-        await self._record_failure_at(tracker_id, "", self.aggregate_thresholds)
+        async with self._lock(tracker_id):
+            if not tracking_id:
+                await self._record_failure_at(tracker_id, "", self.thresholds)
+                return
+            await self._record_failure_at(tracker_id, tracking_id, self.thresholds)
+            aggregate = await self.repo.get_state(tracker_id, "")
+            if (
+                aggregate is not None
+                and aggregate.last_failure_at is not None
+                and datetime.now(UTC) - aggregate.last_failure_at > self.aggregate_window
+            ):
+                await self.repo.reset_consecutive(tracker_id, "")
+            await self._record_failure_at(tracker_id, "", self.aggregate_thresholds)
 
     async def record_not_found(self, tracker_id: str, tracking_id: str) -> None:
         """The carrier does not know this code (yet): back off this code only.
@@ -110,7 +121,8 @@ class HealthManager:
             level3_failures=t.level3_failures,
             level3_hours=t.level1_hours,
         )
-        await self._record_failure_at(tracker_id, tracking_id, capped)
+        async with self._lock(tracker_id):
+            await self._record_failure_at(tracker_id, tracking_id, capped)
 
     async def is_tracker_quarantined(self, tracker_id: str) -> bool:
         """True when the tracker-wide circuit is open (all shipments skipped)."""

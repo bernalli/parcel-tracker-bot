@@ -57,6 +57,6 @@ USER botuser
 # Healthcheck: DB exists and is readable. Opened read-only so a missing
 # database fails the check instead of being silently created empty.
 HEALTHCHECK --interval=5m --timeout=15s --start-period=30s --retries=3 \
-    CMD python -c "import os, pathlib, sqlite3; sqlite3.connect(pathlib.Path(os.getenv('DATABASE_PATH','/app/data/bot.db')).absolute().as_uri() + '?mode=ro', uri=True).execute('SELECT 1')" || exit 1
+    CMD python -c "import os, pathlib, sqlite3; sqlite3.connect(pathlib.Path(os.getenv('DATABASE_PATH','').strip() or '/app/data/bot.db').absolute().as_uri() + '?mode=ro', uri=True).execute('SELECT 1')" || exit 1
 
 CMD ["parcel-tracker"]

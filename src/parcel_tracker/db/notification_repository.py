@@ -2,22 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 
 from parcel_tracker.db.migrations import get_connection
-
-
-def _parse_ts(raw: str | None) -> datetime | None:
-    if not raw:
-        return None
-    cleaned = raw.replace("T", " ").split("+")[0].split("Z")[0].strip()
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            dt = datetime.strptime(cleaned, fmt)  # noqa: DTZ007
-        except ValueError:
-            continue
-        return dt.replace(tzinfo=UTC)
-    return None
+from parcel_tracker.db.repository import parse_ts
 
 
 class NotificationRepository:
@@ -78,7 +66,7 @@ class NotificationRepository:
             row = await cursor.fetchone()
         if row is None:
             return None
-        return _parse_ts(row["sent_at"])
+        return parse_ts(row["sent_at"])
 
     async def upsert_cooldown(self, user_id: int, tracking_number: str, status_value: str) -> None:
         async with get_connection(self._db_path) as conn:

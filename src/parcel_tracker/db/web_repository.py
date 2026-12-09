@@ -102,19 +102,25 @@ class WebRepository:
         self, session_id: str, *, now: datetime | None = None
     ) -> WebSession | None:
         now = now or datetime.now(UTC)
+        now_ts = sql_ts(now)
+        sid_hash = digest(session_id)
         async with get_connection(self._db_path) as conn:
             cursor = await conn.execute(
-                "SELECT user_id, csrf_token, expires_at FROM web_sessions WHERE session_hash = ?",
-                (digest(session_id),),
+                "SELECT user_id, csrf_token, expires_at, last_seen_at FROM web_sessions "
+                "WHERE session_hash = ? AND expires_at >= ?",
+                (sid_hash, now_ts),
             )
             row = await cursor.fetchone()
-            if row is None or str(row["expires_at"]) < sql_ts(now):
+            if row is None:
                 return None
-            await conn.execute(
-                "UPDATE web_sessions SET last_seen_at = ? WHERE session_hash = ?",
-                (sql_ts(now), digest(session_id)),
-            )
-            await conn.commit()
+            last_seen = str(row["last_seen_at"]) if row["last_seen_at"] else None
+            stale_before = sql_ts(now - timedelta(minutes=5))
+            if last_seen is None or last_seen < stale_before:
+                await conn.execute(
+                    "UPDATE web_sessions SET last_seen_at = ? WHERE session_hash = ?",
+                    (now_ts, sid_hash),
+                )
+                await conn.commit()
         expires = datetime.strptime(str(row["expires_at"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
         return WebSession(
             user_id=int(row["user_id"]), csrf_token=str(row["csrf_token"]), expires_at=expires
@@ -141,17 +147,13 @@ class WebRepository:
         token = API_TOKEN_PREFIX + secrets.token_urlsafe(32)
         async with get_connection(self._db_path) as conn:
             cursor = await conn.execute(
-                "SELECT COUNT(*) AS n FROM api_tokens WHERE user_id = ?", (user_id,)
-            )
-            row = await cursor.fetchone()
-            if row is not None and int(row["n"]) >= _MAX_API_TOKENS_PER_USER:
-                return None
-            await conn.execute(
-                "INSERT INTO api_tokens (token_hash, user_id, name) VALUES (?, ?, ?)",
-                (digest(token), user_id, name),
+                "INSERT INTO api_tokens (token_hash, user_id, name) "
+                "SELECT ?, ?, ? "
+                "WHERE (SELECT COUNT(*) FROM api_tokens WHERE user_id = ?) < ?",
+                (digest(token), user_id, name, user_id, _MAX_API_TOKENS_PER_USER),
             )
             await conn.commit()
-        return token
+            return token if cursor.rowcount == 1 else None
 
     async def list_api_tokens(self, user_id: int) -> list[ApiToken]:
         async with get_connection(self._db_path) as conn:
@@ -184,11 +186,22 @@ class WebRepository:
         if not token.startswith(API_TOKEN_PREFIX):
             return None
         now = now or datetime.now(UTC)
+        now_ts = sql_ts(now)
+        tok_hash = digest(token)
         async with get_connection(self._db_path) as conn:
             cursor = await conn.execute(
-                "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ? RETURNING user_id",
-                (sql_ts(now), digest(token)),
+                "SELECT user_id, last_used_at FROM api_tokens WHERE token_hash = ?",
+                (tok_hash,),
             )
             row = await cursor.fetchone()
-            await conn.commit()
-        return int(row["user_id"]) if row else None
+            if row is None:
+                return None
+            last_used = str(row["last_used_at"]) if row["last_used_at"] else None
+            stale_before = sql_ts(now - timedelta(minutes=5))
+            if last_used is None or last_used < stale_before:
+                await conn.execute(
+                    "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?",
+                    (now_ts, tok_hash),
+                )
+                await conn.commit()
+        return int(row["user_id"])

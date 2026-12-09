@@ -7,12 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Marked detection-only `17track`-backed trackers as unconfigured when
+  `TRACK17_API_KEY` is unset so untrackable codes warn on add instead of burning
+  rate-limit tokens or creating spurious quarantine records, and stamped
+  `last_check_at` on `no_tracker` parcels so they do not re-evaluate every tick.
+- Cached registered `17track` IDs in memory to skip redundant `/register` POSTs
+  on recurring polls (falling back automatically if `17track` reports `-18019902`).
+- Added contextual Back buttons to detail, rename, and user-management guided
+  input prompts, and wired `/healthz` to check SQLite readiness (`503` on failure).
+
 ### Fixed
 
 - Carriers that send compressed (gzip) responses, 17track included, failed every
   lookup with "incorrect header check", and the parcel showed as not found. The
   HTTP client decoded the body twice; compressed responses are now decoded once,
-  and plain responses are unchanged.
+  and plain responses are unchanged (#73, thanks @NitzanGeller).
+- Tracker fallback, status, and scraper parsing: `17track` now short-circuits on
+  non-200 register/status responses before decoding JSON and validates response
+  shapes cleanly; DHL Unified API checks country suffixes on word boundaries;
+  DHL Express and the HTML scrapers evaluate selectors in priority order rather
+  than DOM order and skip empty event descriptions.
+- Scheduler, CSV import, logging, and repository edge cases: deduplicated backend
+  health/quarantine state per backend, serialized health writes, preserved UTC
+  datetime comparisons across naive/aware SQLite timestamps, enforced complete
+  erasure of user health/username/notification rows on `/erase`, and prevented
+  CSV formula injection across newlines and leading whitespace.
+- Telegram UI and maps: scoped pending text prompts to `chat_id` and cleared them
+  on commands/documents, enforced the active-parcel limit when reactivating via
+  "Not delivered", escaped user-supplied HTML strings, paginated large parcel
+  pickers, ordered mixed-timezone map events by UTC, and indexed primary GeoNames
+  cities ahead of alternates.
+- CI & container checks: handled empty `DATABASE_PATH` in healthchecks, set
+  `prerelease` / `make_latest` on SBOM release uploads, fixed `git-cliff-action`
+  release notes flag (`--current`), and made `tree-scan.sh` fail closed on
+  regex errors in path stages.
+
+### Security
+
+- Hardened outbound HTTP requests with connect-time SSRF protection (blocking
+  private, loopback, link-local, multicast, and reserved IPs while keeping TLS
+  SNI), cross-origin credential header stripping on redirects, bounded
+  streaming decompression against zip bombs, and total request deadline capping.
+- Added double-submit CSRF protection and full origin `(scheme, host)` checks on
+  the web dashboard login, atomic session touch and API token limit queries, and
+  single-flight concurrency limits + negative-TTL caching on rendered maps.
 
 ## [0.4.1] — 2026-11-06
 

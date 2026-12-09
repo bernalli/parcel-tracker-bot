@@ -33,6 +33,8 @@ FIELD_LIMITS: dict[str, int] = {
 }
 # Free-text seller fields editable from the dashboard (tags are handled apart).
 DETAIL_FIELDS_WEB: tuple[str, ...] = ("name", "order_ref", "recipient", "destination", "notes")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_NOTES_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
 MAX_TAGS = 10
 TAG_MAX_LEN = 24
 
@@ -161,16 +163,16 @@ def matches_specific_carrier(code: str, detector: _DetectorLike | None) -> bool:
 
 
 def has_tracking_source(code: str, detector: _DetectorLike | None) -> bool:
-    """False when no registered tracker would ever fetch ``code``.
+    """False when no configured tracker would ever fetch ``code``.
 
-    With ``TRACK17_API_KEY`` unset there is no catch-all fallback, so a code that
-    no carrier pattern recognises (Poste Italiane domestic, BRT, SDA, ...) is
-    stored but skipped by every poll. ``None`` (no detector wired) means unknown,
-    so it is treated as covered.
+    With ``TRACK17_API_KEY`` unset there is no catch-all fallback (and Track17-backed
+    detectors are detection-only), so a code without a configured source is stored
+    with an untrackable warning and skipped by every poll. ``None`` (no detector wired)
+    means unknown, so it is treated as covered.
     """
     if detector is None:
         return True
-    return bool(detector.detect(code))
+    return any(getattr(t, "is_configured", True) for t in detector.detect(code))
 
 
 def is_known_code_format(code: str, detector: _DetectorLike | None) -> bool:
@@ -326,10 +328,14 @@ def parse_bulk_codes(text: str, detector: _DetectorLike | None) -> list[tuple[st
 
 
 def clip_field(name: str, value: str | None) -> str | None:
-    """Trim a metadata value to its limit; empty becomes None."""
+    """Trim a metadata value to its limit; empty or control-only becomes None."""
     if value is None:
         return None
-    cleaned = " ".join(value.split()) if name != "notes" else value.strip()
+    if name == "notes":
+        normalised = value.replace("\r\n", "\n").replace("\r", "\n")
+        cleaned = _NOTES_CTRL_RE.sub("", normalised).strip()
+    else:
+        cleaned = " ".join(_CTRL_RE.sub(" ", value).split())
     if not cleaned:
         return None
     return cleaned[: FIELD_LIMITS[name]]
@@ -398,9 +404,17 @@ async def add_shipment(
     repo: ShipmentRepo, *, user_id: int, data: ShipmentInput, max_active: int
 ) -> tuple[AddOutcome, Parcel | None]:
     """Validate and store a shipment, enforcing the per-user active cap (0 = no cap)."""
+    from parcel_tracker.db.repository import ActiveLimitError, ParcelRepository  # noqa: PLC0415
+
     parcel = data.to_parcel(user_id)
     if not is_valid_tracking_number(parcel.tracking_number):
         return AddOutcome.INVALID, None
+    if max_active > 0 and isinstance(repo, ParcelRepository):
+        try:
+            created = await repo.create(parcel, max_active=max_active)
+        except ActiveLimitError:
+            return AddOutcome.LIMIT, None
+        return (AddOutcome.DUPLICATE, None) if created is None else (AddOutcome.ADDED, created)
     if max_active > 0 and await repo.count_active_for_user(user_id=user_id) >= max_active:
         # Re-sending a code already tracked is a duplicate, not a cap violation.
         existing = await repo.get_for_user(parcel.tracking_number, user_id=user_id)

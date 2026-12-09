@@ -31,7 +31,7 @@
         {% endfor %}
       </ol>
       {% if p.last_event %}<p class="secondary"><strong>{{ p.last_event }}</strong>{% if p.last_location %} — {{ p.last_location }}{% endif %}</p>{% endif %}
-      {% if stalled %}<div class="flash warn">{{ _("No carrier update for %(d)d days. The parcel may be stuck: consider contacting the carrier.", d=(p.last_change_at|days) or 0) }}</div>{% endif %}
+      {% if stalled %}<div class="flash warn">{{ _("No carrier update for %(d)d days. The parcel may be stuck: consider contacting the carrier.", d=((p.last_change_at or p.created_at)|days) or 0) }}</div>{% endif %}
       <dl class="facts">
         <div><dt>{{ _("Carrier") }}</dt><dd>{{ p.carrier_name or p.carrier_code or _("detecting…") }}</dd></div>
         <div><dt>{{ _("Added") }}</dt><dd>{{ when(p.created_at, "date") }}</dd></div>

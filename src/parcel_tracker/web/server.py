@@ -7,6 +7,7 @@ one database and one set of trackers.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections import OrderedDict
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 from aiohttp import web
 
 from parcel_tracker.web import api, auth, public, views
-from parcel_tracker.web.keys import BOT_DATA, JINJA, MAP_CACHE
+from parcel_tracker.web.keys import BOT_DATA, JINJA, MAP_CACHE, MAP_INFLIGHT, MAP_SEMAPHORE
 from parcel_tracker.web.render import build_environment
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,17 @@ STATIC = Path(__file__).parent / "static"
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 
 
-async def healthz(_request: web.Request) -> web.StreamResponse:
+async def healthz(request: web.Request) -> web.StreamResponse:
+    db_path = getattr(request.app[BOT_DATA].get("config"), "database_path", None)
+    if isinstance(db_path, str) and db_path:
+        from parcel_tracker.db.migrations import get_connection  # noqa: PLC0415
+
+        try:
+            async with get_connection(db_path) as conn:
+                await conn.execute("SELECT 1")
+        except Exception:  # noqa: BLE001 — surface DB unavailability to probes
+            logger.warning("healthz DB check failed", exc_info=True)
+            return web.Response(status=503, text="database unavailable")
     return web.Response(text="ok")
 
 
@@ -45,6 +56,8 @@ def create_app(bot_data: dict[str, Any]) -> web.Application:
     app[BOT_DATA] = bot_data
     app[JINJA] = build_environment()
     app[MAP_CACHE] = OrderedDict()
+    app[MAP_INFLIGHT] = {}
+    app[MAP_SEMAPHORE] = asyncio.Semaphore(4)
     app.add_routes(
         [
             web.get("/healthz", healthz),

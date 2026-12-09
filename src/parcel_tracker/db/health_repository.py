@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from parcel_tracker.db.migrations import get_connection
+from parcel_tracker.db.repository import parse_ts, utc_iso
 
 
 @dataclass(slots=True)
@@ -80,7 +81,7 @@ class HealthRepository:
                 ON CONFLICT(tracker_id, tracking_id) DO UPDATE SET
                   quarantine_until = excluded.quarantine_until
                 """,
-                (tracker_id, tracking_id, quarantine_until.isoformat()),
+                (tracker_id, tracking_id, utc_iso(quarantine_until)),
             )
             await conn.commit()
 
@@ -94,7 +95,7 @@ class HealthRepository:
             row = await cursor.fetchone()
         if row is None or row["quarantine_until"] is None:
             return False
-        until = _parse_ts(row["quarantine_until"])
+        until = parse_ts(row["quarantine_until"])
         return until is not None and until > datetime.now(UTC)
 
     async def get_state(self, tracker_id: str, tracking_id: str = "") -> HealthState | None:
@@ -109,11 +110,11 @@ class HealthRepository:
         return HealthState(
             tracker_id=row["tracker_id"],
             tracking_id=row["tracking_id"],
-            last_success_at=_parse_ts(row["last_success_at"]),
-            last_failure_at=_parse_ts(row["last_failure_at"]),
+            last_success_at=parse_ts(row["last_success_at"]),
+            last_failure_at=parse_ts(row["last_failure_at"]),
             consecutive_failures=row["consecutive_failures"],
             consecutive_successes=row["consecutive_successes"],
-            quarantine_until=_parse_ts(row["quarantine_until"]),
+            quarantine_until=parse_ts(row["quarantine_until"]),
             total_checks=row["total_checks"],
             total_failures=row["total_failures"],
         )
@@ -129,11 +130,11 @@ class HealthRepository:
             yield HealthState(
                 tracker_id=row["tracker_id"],
                 tracking_id=row["tracking_id"],
-                last_success_at=_parse_ts(row["last_success_at"]),
-                last_failure_at=_parse_ts(row["last_failure_at"]),
+                last_success_at=parse_ts(row["last_success_at"]),
+                last_failure_at=parse_ts(row["last_failure_at"]),
                 consecutive_failures=row["consecutive_failures"],
                 consecutive_successes=row["consecutive_successes"],
-                quarantine_until=_parse_ts(row["quarantine_until"]),
+                quarantine_until=parse_ts(row["quarantine_until"]),
                 total_checks=row["total_checks"],
                 total_failures=row["total_failures"],
             )
@@ -165,17 +166,21 @@ class HealthRepository:
 
     async def count_quarantined(self) -> int:
         """Number of distinct trackers currently in (non-expired) quarantine."""
+        now = datetime.now(UTC)
         async with get_connection(self._db_path) as conn:
             cursor = await conn.execute(
                 # Only the tracker-wide row (tracking_id = ''): one quarantined
                 # shipment code does not make its whole tracker unavailable.
-                "SELECT COUNT(DISTINCT tracker_id) AS n FROM tracker_health "
-                "WHERE tracking_id = '' AND quarantine_until IS NOT NULL "
-                "AND quarantine_until > ?",
-                (datetime.now(UTC).isoformat(),),
+                "SELECT tracker_id, quarantine_until FROM tracker_health "
+                "WHERE tracking_id = '' AND quarantine_until IS NOT NULL",
             )
-            row = await cursor.fetchone()
-        return int(row["n"]) if row else 0
+            rows = await cursor.fetchall()
+        active = {
+            str(r["tracker_id"])
+            for r in rows
+            if (until := parse_ts(r["quarantine_until"])) is not None and until > now
+        }
+        return len(active)
 
     async def prune_orphans(self) -> int:
         """Delete per-shipment rows whose code no active parcel tracks any more.
@@ -190,18 +195,3 @@ class HealthRepository:
             )
             await conn.commit()
             return int(cursor.rowcount or 0)
-
-
-def _parse_ts(raw: str | None) -> datetime | None:
-    if not raw:
-        return None
-    # SQLite returns CURRENT_TIMESTAMP as 'YYYY-MM-DD HH:MM:SS'
-    cleaned = raw.replace("T", " ").split("+")[0].split("Z")[0].strip()
-    try:
-        dt = datetime.strptime(cleaned, "%Y-%m-%d %H:%M:%S.%f")  # noqa: DTZ007
-    except ValueError:
-        try:
-            dt = datetime.strptime(cleaned, "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007
-        except ValueError:
-            return None
-    return dt.replace(tzinfo=UTC)

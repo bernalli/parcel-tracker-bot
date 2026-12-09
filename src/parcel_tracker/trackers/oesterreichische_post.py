@@ -16,6 +16,7 @@ from parcel_tracker.core.tracker_base import (
     classify_exception,
     classify_status,
     last_location_from,
+    select_first,
 )
 from parcel_tracker.db.models import ShipmentStatus, TrackingEvent
 
@@ -124,13 +125,18 @@ class OesterreichischePostTracker(AbstractTracker):
         for row in soup.select(
             ".tracking-event, tr.tracking-event, .tracking-events tr, .shipment-events tr"
         ):
-            date_el = row.select_one(".event-date, .tracking-date, .date, td:nth-child(1)")
-            loc_el = row.select_one(
-                ".event-location, .tracking-location, .location, td:nth-child(2)"
+            date_el = select_first(row, ".event-date", ".tracking-date", ".date", "td:nth-child(1)")
+            loc_el = select_first(
+                row, ".event-location", ".tracking-location", ".location", "td:nth-child(2)"
             )
-            desc_el = row.select_one(
-                ".event-description, .event-status, .tracking-status-text, "
-                ".description, td:nth-child(4), td:nth-child(3)"
+            desc_el = select_first(
+                row,
+                ".event-description",
+                ".event-status",
+                ".tracking-status-text",
+                ".description",
+                "td:nth-child(4)",
+                "td:nth-child(3)",
             )
             if not desc_el:
                 continue
@@ -153,8 +159,8 @@ class OesterreichischePostTracker(AbstractTracker):
                 carrier_name="Österreichische Post",
             )
 
-        status_el = soup.select_one(
-            ".tracking-status, .delivery-status, .shipment-status, .package-status"
+        status_el = select_first(
+            soup, ".tracking-status", ".delivery-status", ".shipment-status", ".package-status"
         )
         status_raw = status_el.get_text(strip=True) if status_el else events[0].description
         status = self._map_status(status_raw)

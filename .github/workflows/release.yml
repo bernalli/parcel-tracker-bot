@@ -35,7 +35,7 @@ jobs:
         uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
         with:
           config: cliff.toml
-          args: --tag ${{ inputs.tag }} --strip header
+          args: --current --strip header
         env:
           OUTPUT: CHANGELOG_RELEASE.md
 
@@ -47,3 +47,4 @@ jobs:
           body_path: CHANGELOG_RELEASE.md
           draft: false
           prerelease: ${{ contains(inputs.tag, '-rc.') }}
+          make_latest: ${{ contains(inputs.tag, '-rc.') && 'false' || 'true' }}

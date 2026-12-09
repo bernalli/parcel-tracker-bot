@@ -50,6 +50,9 @@ async def cmd_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except ValueError:
         await update.message.reply_text(messages.adduser_usage(), parse_mode="HTML")
         return
+    if new_user_id <= 0:
+        await update.message.reply_text(messages.adduser_usage(), parse_mode="HTML")
+        return
 
     user_repo = context.bot_data["user_repo"]
     added = await user_repo.add_user(user_id=new_user_id, added_by=user.id)

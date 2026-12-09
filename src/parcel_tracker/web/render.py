@@ -76,16 +76,6 @@ def status_icon(status: ShipmentStatus) -> Markup:
     return icon(_STATUS_ICON.get(status, "pending"))
 
 
-def _gettext(message: str, **variables: Any) -> str:
-    text = _(message)
-    return text % variables if variables else text
-
-
-def _ngettext(singular: str, plural: str, n: int, **variables: Any) -> str:
-    variables.setdefault("num", n)
-    return _n(singular, plural, n) % variables
-
-
 def build_environment() -> jinja2.Environment:
     env = jinja2.Environment(
         loader=jinja2.FileSystemLoader(str(TEMPLATES)),
@@ -95,8 +85,8 @@ def build_environment() -> jinja2.Environment:
         lstrip_blocks=True,
         undefined=jinja2.StrictUndefined,
     )
-    # newstyle gettext: {{ _("Hello %(name)s", name=x) }} escapes variables.
-    env.install_gettext_callables(_gettext, _ngettext, newstyle=True)  # type: ignore[attr-defined]
+    # newstyle gettext: {{ _("Hello %(name)s", name=x) }} escapes variables once.
+    env.install_gettext_callables(_, _n, newstyle=True)  # type: ignore[attr-defined]
     env.globals.update(
         status_label=status_label,
         status_class=lambda s: _GROUP_CLASS[status_group(s)],

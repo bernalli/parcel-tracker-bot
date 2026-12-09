@@ -11,8 +11,6 @@ import re
 import unicodedata
 from pathlib import Path
 
-_MAX_ALTERNATES = 15  # bound per-city alternates to keep the in-memory index reasonable
-
 _PAREN_RE = re.compile(r"\([^)]*\)")  # "(134)", "(MI)"
 _LEADING_CODE_RE = re.compile(r"^\d{3,6}\b\s*")  # postal / leading numeric code
 _GENERIC_SUFFIXES = ("city", "town")
@@ -50,6 +48,15 @@ _PREFIXES = (
 _US_STATES = frozenset(
     "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT "
     "NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR".lower().split()
+)
+
+# Italian province abbreviations ("Milano, MI", "Bologna, BO"). Several
+# overlap ISO country codes (BO, FI, NA, TO, BG, BS, CA).
+_IT_PROVINCES = frozenset(
+    "AG AL AN AO AP AQ AR AT AV BA BG BI BL BN BO BR BS BT BZ CA CB CE CH CL CN CO CR CS CT CZ "
+    "EN FC FE FG FI FM FR GE GO GR IM IS KR LC LE LI LO LT LU MB MC ME MI MN MO MS MT NA NO NU "
+    "OR PA PC PD PE PG PI PN PO PR PT PU PV PZ RA RC RE RG RI RM RN RO SA SI SO SP SR SS SU SV "
+    "TA TE TN TO TP TR TS TV UD VA VB VC VE VI VR VT".lower().split()
 )
 
 _COUNTRY_TO_ISO = {
@@ -108,6 +115,8 @@ class Geocoder:
         # rank is a larger place. One tuple per row, shared by all its keys.
         self._by_city_country: dict[tuple[str, str], _Entry] = {}
         self._by_city: dict[str, _Entry] = {}
+        self._known_countries: set[str] = set()
+        rows: list[tuple[str, str, str, _Entry, str]] = []
         for rank, raw in enumerate(dataset_path.read_text(encoding="utf-8").splitlines()):
             if not raw or raw.startswith("#"):
                 continue
@@ -120,22 +129,22 @@ class Geocoder:
             except ValueError:
                 continue
             cc_n = _norm(cc)
-            for n in self._row_keys(name, ascii_name, alternates):
+            self._known_countries.add(cc_n)
+            rows.append((name, ascii_name, alternates, coord, cc_n))
+
+        # Index primary/ASCII names before alternates so an alternate (e.g.
+        # Dayton -> "Venice") never shadows a primary city name ("Venice, IT").
+        for name, ascii_name, _alternates, coord, cc_n in rows:
+            for n in self._primary_keys(name, ascii_name):
+                self._by_city_country.setdefault((n, cc_n), coord)
+                self._by_city.setdefault(n, coord)
+        for _name, _ascii_name, alternates, coord, cc_n in rows:
+            for n in self._alternate_keys(alternates):
                 self._by_city_country.setdefault((n, cc_n), coord)
                 self._by_city.setdefault(n, coord)
 
     @staticmethod
-    def _row_keys(name: str, ascii_name: str, alternates: str) -> set[str]:
-        """Normalised lookup keys for one TSV row: primary, ascii, a bounded set
-        of word-like alternates, plus generic-suffix-stripped variants."""
-        names: set[str] = {name, ascii_name}
-        count = 0
-        for alt in alternates.split(","):
-            if count >= _MAX_ALTERNATES:
-                break
-            if _is_wordlike(alt):
-                names.add(alt)
-                count += 1
+    def _expand_variants(names: set[str]) -> set[str]:
         keys: set[str] = set()
         for x in names:
             if not x:
@@ -147,14 +156,25 @@ class Geocoder:
                     keys.add(nx[: -(len(suf) + 1)].strip())
         return keys
 
-    @staticmethod
-    def _country_iso(segment: str) -> str | None:
+    @classmethod
+    def _primary_keys(cls, name: str, ascii_name: str) -> set[str]:
+        return cls._expand_variants({name, ascii_name})
+
+    @classmethod
+    def _alternate_keys(cls, alternates: str) -> set[str]:
+        return cls._expand_variants({alt for alt in alternates.split(",") if _is_wordlike(alt)})
+
+    def _country_iso(self, segment: str) -> str | None:
         """Map a trailing segment to an ISO-2 country code, or None if it is not
-        a recognisable country (name or 2-letter code)."""
+        a recognisable country (name, known TSV ISO code, US state, or IT province)."""
         n = _norm(segment)
         if n in _COUNTRY_TO_ISO:
             return _COUNTRY_TO_ISO[n]
-        if len(n) == 2 and n.isalpha():
+        if (
+            len(n) == 2
+            and n.isalpha()
+            and (n in self._known_countries or n in _US_STATES or n in _IT_PROVINCES)
+        ):
             return n
         return None
 
@@ -201,20 +221,25 @@ class Geocoder:
         last = _norm(segments[-1])
         country = self._country_iso(segments[-1]) if len(segments) >= 2 else None  # noqa: PLR2004
         candidates = segments[:-1] if country else segments
-        # "CITY, ST" from a US carrier: the two letters may be a state that is also
-        # a country code (CA, DE, IN…), so both readings are considered.
+        # "CITY, ST" / "CITY, PR": the two letters may be a state/province that is
+        # also a country code (CA, DE, BO, FI…), so both readings are considered.
         state_or_country = country is not None and len(last) == 2 and last in _US_STATES  # noqa: PLR2004
+        province_or_country = country is not None and len(last) == 2 and last in _IT_PROVINCES  # noqa: PLR2004
         if country == "us" and len(candidates) >= 2 and _norm(candidates[-1]) in _US_STATES:  # noqa: PLR2004
             candidates = candidates[:-1]  # "CITY, ST, US": the state is not a city
+        elif country == "it" and len(candidates) >= 2 and _norm(candidates[-1]) in _IT_PROVINCES:  # noqa: PLR2004
+            candidates = candidates[:-1]  # "CITY, PR, IT": the province is not a city
         for seg in candidates:
             for variant in self._clean_variants(seg):
-                hit = self._lookup(variant, country, also_us=state_or_country)
+                hit = self._lookup(
+                    variant, country, also_us=state_or_country, also_it=province_or_country
+                )
                 if hit is not None:
                     return hit
         return None
 
     def _lookup(
-        self, variant: str, country: str | None, *, also_us: bool
+        self, variant: str, country: str | None, *, also_us: bool, also_it: bool = False
     ) -> tuple[float, float] | None:
         if country is None:
             entry = self._by_city.get(variant)
@@ -226,4 +251,8 @@ class Geocoder:
             # "Sacramento, CA" (no such city in Canada) lands in California.
             if us is not None and (entry is None or us[2] < entry[2]):
                 entry = us
+        if also_it:
+            it = self._by_city_country.get((variant, "it"))
+            if entry is None and it is not None:
+                entry = it
         return (entry[0], entry[1]) if entry else None

@@ -43,8 +43,17 @@ async def test_dashboard_serves_while_the_bot_runs(tmp_path, monkeypatch) -> Non
         async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as http:
             async with http.get(f"http://127.0.0.1:{port}/healthz") as resp:
                 assert resp.status == 200
+            async with http.get(f"http://127.0.0.1:{port}/login?t={token}") as resp:
+                assert resp.status == 200
+                import re
+
+                match = re.search(r'name="csrf" value="([^"]+)"', await resp.text())
+                assert match
+                login_csrf = match.group(1)
             async with http.post(
-                f"http://127.0.0.1:{port}/login", data={"t": token}, allow_redirects=False
+                f"http://127.0.0.1:{port}/login",
+                data={"t": token, "csrf": login_csrf},
+                allow_redirects=False,
             ) as resp:
                 assert resp.status == 303
             async with http.get(f"http://127.0.0.1:{port}/") as resp:
@@ -79,3 +88,15 @@ async def test_port_in_use_does_not_stop_the_bot(tmp_path, monkeypatch) -> None:
         )
         await _start_web(application)  # type: ignore[arg-type]
     assert "web_server" not in application.bot_data
+
+
+async def test_healthz_returns_503_when_database_unreadable(tmp_path) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from parcel_tracker.web.server import create_app
+
+    # Point database_path at an existing directory so sqlite connect/SELECT 1 fails.
+    app = create_app({"config": SimpleNamespace(database_path=str(tmp_path))})
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.get("/healthz")
+        assert resp.status == 503

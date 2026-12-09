@@ -117,7 +117,14 @@ async def handle_csv_document(update: Update, context: ContextTypes.DEFAULT_TYPE
         await message.reply_text(messages.import_too_large(), parse_mode="HTML")
         return
     telegram_file = await document.get_file()
+    remote_size = getattr(telegram_file, "file_size", None)
+    if remote_size is not None and remote_size > MAX_IMPORT_BYTES:
+        await message.reply_text(messages.import_too_large(), parse_mode="HTML")
+        return
     data = bytes(await telegram_file.download_as_bytearray())
+    if len(data) > MAX_IMPORT_BYTES:
+        await message.reply_text(messages.import_too_large(), parse_mode="HTML")
+        return
     config = context.bot_data.get("config")
     try:
         report = await import_csv(
@@ -126,8 +133,13 @@ async def handle_csv_document(update: Update, context: ContextTypes.DEFAULT_TYPE
             data=data,
             max_active=int(getattr(config, "max_active_shipments", 0) or 0),
         )
-    except CsvImportError:
-        await message.reply_text(messages.import_unreadable(), parse_mode="HTML")
+    except CsvImportError as exc:
+        msg = (
+            messages.import_too_large()
+            if "large" in str(exc).lower()
+            else messages.import_unreadable()
+        )
+        await message.reply_text(msg, parse_mode="HTML")
         return
     await message.reply_text(
         messages.import_report(
@@ -151,6 +163,8 @@ async def share_parcel(
     user = update.effective_user
     message = update.effective_message
     if user is None or message is None:
+        return
+    if not await _in_private_chat(update):
         return
     config = _web_config(context)
     if config is None:
@@ -192,11 +206,11 @@ async def show_details_menu(
         return
     parcel = await context.bot_data["parcel_repo"].get_for_user(tracking_number, user_id=user.id)
     if parcel is None:
-        await query.edit_message_text(messages.parcel_not_found(tracking_number), parse_mode="HTML")
+        await messages.safe_edit_text(query, messages.parcel_not_found(tracking_number))
         return
-    await query.edit_message_text(
+    await messages.safe_edit_text(
+        query,
         messages.details_menu(parcel),
-        parse_mode="HTML",
         reply_markup=details_keyboard(tracking_number),
     )
 
@@ -207,9 +221,19 @@ async def ask_detail(
     query = update.callback_query
     if query is None or field not in DETAIL_FIELDS:
         return
-    set_pending(context, "detail", tn=tracking_number, field=field)
-    await query.edit_message_text(
-        messages.ask_detail_value(_field_label(field), tracking_number), parse_mode="HTML"
+    back_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(_("⬅️ Back"), callback_data=f"parcel:details:{tracking_number}")]]
+    )
+    chat = getattr(getattr(query, "message", None), "chat", None)
+    if chat is not None and getattr(chat, "type", ChatType.PRIVATE) != ChatType.PRIVATE:
+        await messages.safe_edit_text(query, messages.private_chat_only(), reply_markup=back_markup)
+        return
+    chat_id = getattr(chat, "id", None)
+    set_pending(context, "detail", chat_id=chat_id, tn=tracking_number, field=field)
+    await messages.safe_edit_text(
+        query,
+        messages.ask_detail_value(_field_label(field), tracking_number),
+        reply_markup=back_markup,
     )
 
 
@@ -239,6 +263,9 @@ async def consume_detail(
     from parcel_tracker.bot.keyboards import parcel_actions_keyboard  # noqa: PLC0415
 
     parcel = await repo.get_for_user(tracking_number, user_id=user_id)
+    if parcel is None:
+        await reply_to.reply_text(messages.parcel_not_found(tracking_number), parse_mode="HTML")
+        return
     await reply_to.reply_text(
         messages.detail_saved(_field_label(field)) + "\n\n" + messages.parcel_detail_card(parcel),
         parse_mode="HTML",
@@ -259,8 +286,8 @@ async def toggle_seller_mode(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await settings.set_seller_mode(user.id, enabled)
     from parcel_tracker.bot.keyboards import settings_submenu  # noqa: PLC0415
 
-    await query.edit_message_text(
+    await messages.safe_edit_text(
+        query,
         messages.seller_mode_changed(enabled),
-        parse_mode="HTML",
         reply_markup=settings_submenu(seller_mode=enabled),
     )

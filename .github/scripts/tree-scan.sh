@@ -203,7 +203,7 @@ fi
 # ---------------------------------------------------------------------------
 # Publishable allowlists — generic path/format patterns, no secret content.
 # ---------------------------------------------------------------------------
-ATTRIBUTION_PATHS='^AUTHORS$|^NOTICE$|^LICENSE|^CITATION|^README\.md$|^pyproject\.toml$|(^|/)package\.json$|^ietf/|(^|/)CONTRIBUTING\.md$|^\.mailmap$|^PATENTS\.md$'
+ATTRIBUTION_PATHS='^AUTHORS$|^NOTICE$|^LICENSE(\.[A-Za-z0-9]+)?$|^CITATION(\.[A-Za-z0-9]+)?$|^README\.md$|^pyproject\.toml$|(^|/)package\.json$|^ietf/|^CONTRIBUTING\.md$|^\.mailmap$|^PATENTS\.md$'
 PII_ALLOW='192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|2001:db8|127\.0\.0\.1|0\.0\.0\.0|255\.255\.255|(^|[^:0-9a-f])::1([^0-9a-f:]|$)|@([A-Za-z0-9-]+\.)*[Ee]xample(\.[A-Za-z]{2,})?|@[Ee]x\.[A-Za-z]|@([Tt]est|[Ii]nvalid|[Ll]ocalhost)\b|@[A-Za-z0-9-]*\.?([Ee]xample|[Ii]nvalid|[Tt]est)\b|@[A-Za-z]\.[A-Za-z]{2,4}\b|[0-9]+\+bernalli@users\.noreply\.github\.com|noreply@github\.com|@pytest\.|@dataclass|@property|@staticmethod|@classmethod|@abstractmethod|LL@li\.org'
 
 fail=0
@@ -270,7 +270,12 @@ fi
 # STAGE: PATH — tracked paths matching LEAK_PATH_TERMS. The path is the
 # finding.
 # ---------------------------------------------------------------------------
-grep -z -E "$PATH_TERMS" "$tracked_file" > "$path_hits" || true
+_rc=0
+grep -z -E -e "$PATH_TERMS" "$tracked_file" > "$path_hits" || _rc=$?
+if [ "$_rc" -gt 1 ]; then
+    echo "tree-scan: invalid regex in LEAK_PATH_TERMS (grep rc=$_rc), unable to measure" >&2
+    exit 3
+fi
 path_count="$(count_nul "$path_hits")"
 if [ "$path_count" -gt 0 ]; then
     fail=1
@@ -288,10 +293,29 @@ fi
 # PII stage.
 # ---------------------------------------------------------------------------
 pathterm_hits="$(mktemp)"; pathterm_tmp="$(mktemp)"
-grep -z -w -E "$WORD_TERMS|$NAME_TERMS" "$tracked_file" > "$pathterm_tmp" || true
-grep -z -E "$PHRASE_TERMS" "$tracked_file" >> "$pathterm_tmp" || true
-grep -z -E "$PII_TERMS" "$tracked_file" 2>/dev/null \
-    | grep -z -v -E "$PII_ALLOW" >> "$pathterm_tmp" || true
+_rc=0
+grep -z -w -E -e "$WORD_TERMS|$NAME_TERMS" "$tracked_file" > "$pathterm_tmp" || _rc=$?
+if [ "$_rc" -gt 1 ]; then
+    rm -f "$pathterm_tmp" "$pathterm_hits"
+    echo "tree-scan: invalid regex in WORD/NAME path-terms (grep rc=$_rc), unable to measure" >&2
+    exit 3
+fi
+_rc=0
+grep -z -E -e "$PHRASE_TERMS" "$tracked_file" >> "$pathterm_tmp" || _rc=$?
+if [ "$_rc" -gt 1 ]; then
+    rm -f "$pathterm_tmp" "$pathterm_hits"
+    echo "tree-scan: invalid regex in PHRASE path-terms (grep rc=$_rc), unable to measure" >&2
+    exit 3
+fi
+grep -z -E -e "$PII_TERMS" "$tracked_file" 2>/dev/null \
+    | grep -z -v -E -e "$PII_ALLOW" >> "$pathterm_tmp"
+_pii_rc=("${PIPESTATUS[@]}")
+if [ "${_pii_rc[0]:-0}" -gt 1 ] || [ "${_pii_rc[1]:-0}" -gt 1 ]; then
+    rm -f "$pathterm_tmp" "$pathterm_hits"
+    echo "tree-scan: invalid regex in PII path-terms (grep rc=${_pii_rc[0]:-0}/${_pii_rc[1]:-0}), unable to measure" >&2
+    exit 3
+fi
+unset _rc _pii_rc
 sort -z -u "$pathterm_tmp" > "$pathterm_hits"
 pathterm_count="$(count_nul "$pathterm_hits")"
 rm -f "$pathterm_tmp"
@@ -325,7 +349,7 @@ echo "tree-scan: $large_count files > $MAX_BYTES bytes excluded from the 4 conte
 # handled as "match nothing" explicitly rather than by accident.
 # ---------------------------------------------------------------------------
 if [ -n "$EXCLUDE_PATHS" ]; then
-    grep -z -E "$EXCLUDE_PATHS" "$tracked_file" > "$excludepaths_hits"
+    grep -z -E -e "$EXCLUDE_PATHS" "$tracked_file" > "$excludepaths_hits"
     _eg=$?
     if [ "$_eg" -gt 1 ]; then
         echo "PRECONDITION MISSING: LEAK_EXCLUDE_PATHS is not a valid extended regex (grep rc=$_eg); the exclusion would not have been applied and the log would say '0 files excluded'" >&2
@@ -339,7 +363,14 @@ excludepaths_count="$(count_nul "$excludepaths_hits")"
 echo "tree-scan: $excludepaths_count files excluded from the 4 content stages by LEAK_EXCLUDE_PATHS (never from the PATH stage)" >&2
 
 sort -z -u "$path_hits" "$large_file" "$excludepaths_hits" > "$content_excl"
-grep -z -E "$ATTRIBUTION_PATHS" "$tracked_file" > "${tracked_file}.attrib" || true
+_attrib_rc=0
+grep -z -E -e "$ATTRIBUTION_PATHS" "$tracked_file" > "${tracked_file}.attrib" || _attrib_rc=$?
+if [ "$_attrib_rc" -gt 1 ]; then
+    rm -f "${tracked_file}.attrib"
+    echo "tree-scan: invalid regex in ATTRIBUTION_PATHS (grep rc=$_attrib_rc), unable to measure" >&2
+    exit 3
+fi
+unset _attrib_rc
 sort -z -u "$content_excl" "${tracked_file}.attrib" > "$name_excl"
 rm -f "${tracked_file}.attrib"
 
@@ -447,7 +478,24 @@ git_grep_records "" "$PII_TERMS" "$pii_raw" NAME_EXCLUDE_ARGS
 # PII_ALLOW against anything but the content itself.
 awk -F'\t' '{ c=$0; sub(/^[^\t]*\t[^\t]*\t/, "", c); print c }' "$pii_raw" > "${pii_raw}.content"
 awk -F'\t' '{print $1":"$2}' "$pii_raw" > "${pii_raw}.pathline"
-grep -nE "$PII_ALLOW" "${pii_raw}.content" 2>/dev/null | cut -d: -f1 | sort -un > "${pii_raw}.allow_lines"
+: > "${pii_raw}.allow_lines"
+if [ -s "${pii_raw}.content" ]; then
+    grep -nE -e "$PII_ALLOW" "${pii_raw}.content" 2>/dev/null > "${pii_raw}.cand_lines"
+    _pii_allow_rc=$?
+    if [ "$_pii_allow_rc" -gt 1 ]; then
+        rm -f "${pii_raw}.content" "${pii_raw}.pathline" "${pii_raw}.allow_lines" "${pii_raw}.cand_lines"
+        echo "tree-scan: invalid regex in PII_ALLOW (grep rc=$_pii_allow_rc), unable to measure" >&2
+        exit 3
+    fi
+    while IFS=: read -r _ln _line_content; do
+        _unallowed="$(printf '%s\n' "$_line_content" | grep -oE -e "$PII_TERMS" | grep -vE -e "$PII_ALLOW" || true)"
+        if [ -z "$_unallowed" ]; then
+            printf '%s\n' "$_ln" >> "${pii_raw}.allow_lines"
+        fi
+    done < "${pii_raw}.cand_lines"
+    rm -f "${pii_raw}.cand_lines"
+    unset _pii_allow_rc _ln _line_content _unallowed
+fi
 # The classic "NR==FNR{arr[$0]=1;next}" two-file join misfires when the
 # FIRST file (allow_lines) is EMPTY: FNR resets per file but NR is
 # cumulative, so with a 0-line file1, NR and FNR stay in LOCKSTEP for the

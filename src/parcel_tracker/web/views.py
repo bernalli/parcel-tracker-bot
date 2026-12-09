@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import time
 from collections import OrderedDict
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -23,6 +25,7 @@ from parcel_tracker.core.shipments import (
     clip_field,
     extract_code_and_name,
     is_stalled,
+    looks_like_tracking,
     needs_attention,
     new_share_token,
     share_token_for,
@@ -33,8 +36,8 @@ from parcel_tracker.db.models import Parcel, ShipmentStatus
 from parcel_tracker.db.repository import ParcelRepository
 from parcel_tracker.db.settings_repository import SHOP_NAME, SettingsRepository
 from parcel_tracker.i18n import LOCALE_DIR, available_locales
-from parcel_tracker.web.auth import bot_data, session, user_id, web_repo
-from parcel_tracker.web.keys import MAP_CACHE, SESSION
+from parcel_tracker.web.auth import bot_data, read_post, session, user_id, web_repo
+from parcel_tracker.web.keys import MAP_CACHE, MAP_INFLIGHT, MAP_SEMAPHORE, SESSION
 from parcel_tracker.web.render import pick_language, render
 
 logger = logging.getLogger(__name__)
@@ -42,6 +45,7 @@ logger = logging.getLogger(__name__)
 PAGE_SIZE = 50
 VIEWS = ("active", "attention", "delivered", "archived", "all")
 _MAP_CACHE_SIZE = 64
+_MAP_FAIL_TTL_S = 60.0
 _TOKEN_NAME_MAX = 40
 _SHOP_NAME_MAX = 60
 
@@ -305,7 +309,7 @@ def _max_active(request: web.Request) -> int:
 
 
 async def create_shipment(request: web.Request) -> web.StreamResponse:
-    form = await request.post()
+    form = await read_post(request)
     uid = user_id(request)
     bulk = str(form.get("codes") or "").strip()
     if bulk:
@@ -340,6 +344,9 @@ async def _create_bulk(request: web.Request, uid: int, text: str) -> web.StreamR
         if not line:
             continue
         code, name = extract_code_and_name(line, detector)
+        if not looks_like_tracking(code, detector):
+            counts[AddOutcome.INVALID] += 1
+            continue
         outcome, _parcel = await add_shipment(
             _repo(request),
             user_id=uid,
@@ -385,7 +392,7 @@ async def shipment_detail(request: web.Request) -> web.StreamResponse:
 
 async def update_shipment(request: web.Request) -> web.StreamResponse:
     parcel = await _parcel_or_404(request)
-    form = await request.post()
+    form = await read_post(request)
     fields: dict[str, str | list[str] | None] = {
         key: clip_field(key, str(form.get(key) or "")) for key in DETAIL_FIELDS_WEB
     }
@@ -436,13 +443,14 @@ async def restore_shipment(request: web.Request) -> web.StreamResponse:
 async def delete_shipment(request: web.Request) -> web.StreamResponse:
     parcel = await _parcel_or_404(request)
     await _repo(request).delete_for_user(parcel.tracking_number, user_id=parcel.user_id)
+    _evict_map_cache(request, user_id=parcel.user_id, tracking_number=parcel.tracking_number)
     raise _redirect("/shipments", msg="deleted")
 
 
 async def share_shipment(request: web.Request) -> web.StreamResponse:
     """Create the customer link, or keep the current one; ``rotate=1`` replaces it."""
     parcel = await _parcel_or_404(request)
-    rotate = (await request.post()).get("rotate") == "1"
+    rotate = (await read_post(request)).get("rotate") == "1"
     token = new_share_token() if rotate else share_token_for(parcel)
     await _repo(request).set_share_token(
         parcel.tracking_number, user_id=parcel.user_id, token=token
@@ -470,36 +478,81 @@ async def map_response(request: web.Request, parcel: Parcel) -> web.StreamRespon
     )
 
 
-async def render_map(request: web.Request, parcel: Parcel) -> bytes | None:
-    """Route map PNG for a parcel, cached until the parcel changes."""
-    bd = bot_data(request)
-    geocoder, renderer = bd.get("geocoder"), bd.get("map_renderer")
-    if geocoder is None or renderer is None:
-        return None
-    cache: OrderedDict[tuple[int, str, str], bytes | None] = request.app[MAP_CACHE]
-    key = (parcel.user_id, parcel.tracking_number, str(parcel.last_change_at))
-    if key in cache:
-        cache.move_to_end(key)
-        return cache[key]
+def _evict_map_cache(
+    request: web.Request, *, user_id: int, tracking_number: str | None = None
+) -> None:
+    cache: OrderedDict[tuple[int, str, str], tuple[bytes | None, float]] = request.app[MAP_CACHE]
+    for key in [
+        k for k in cache if k[0] == user_id and (tracking_number is None or k[1] == tracking_number)
+    ]:
+        cache.pop(key, None)
+
+
+def _store_map_cache(
+    cache: OrderedDict[tuple[int, str, str], tuple[bytes | None, float]],
+    key: tuple[int, str, str],
+    png: bytes | None,
+    expires_at: float,
+) -> None:
+    cache[key] = (png, expires_at)
+    while len(cache) > _MAP_CACHE_SIZE:
+        cache.popitem(last=False)
+
+
+async def _compute_map_entry(request: web.Request, parcel: Parcel) -> tuple[bytes | None, float]:
     from parcel_tracker.maps.route import build_route_waypoints  # noqa: PLC0415
     from parcel_tracker.maps.transport import infer_transport_mode  # noqa: PLC0415
 
-    history = await _repo(request).get_history(
-        parcel.tracking_number, limit=50, user_id=parcel.user_id
-    )
-    waypoints = build_route_waypoints(history, geocoder)
-    png: bytes | None = None
-    if waypoints:
+    bd = bot_data(request)
+    geocoder, renderer = bd.get("geocoder"), bd.get("map_renderer")
+    if geocoder is None or renderer is None:
+        return None, math.inf
+    try:
+        history = await _repo(request).get_history(
+            parcel.tracking_number, limit=50, user_id=parcel.user_id
+        )
+        waypoints = build_route_waypoints(history, geocoder)
+        if not waypoints:
+            return None, math.inf
         mode = infer_transport_mode(parcel.carrier_name, parcel.last_event)
-        try:
+        async with request.app[MAP_SEMAPHORE]:
             png = await asyncio.to_thread(renderer.render_route, waypoints, mode=mode)
-        except Exception:  # noqa: BLE001 — a map is decoration; never fail the page
-            logger.warning("web map render failed", exc_info=True)
-            return None
-    cache[key] = png
-    while len(cache) > _MAP_CACHE_SIZE:
-        cache.popitem(last=False)
-    return png
+    except Exception:  # noqa: BLE001 — a map is decoration; never fail the page
+        logger.warning("web map render failed", exc_info=True)
+        return None, time.monotonic() + _MAP_FAIL_TTL_S
+    return png, math.inf
+
+
+async def _finish_map_entry(
+    request: web.Request, key: tuple[int, str, str], parcel: Parcel
+) -> bytes | None:
+    cache: OrderedDict[tuple[int, str, str], tuple[bytes | None, float]] = request.app[MAP_CACHE]
+    inflight: dict[tuple[int, str, str], asyncio.Future[bytes | None]] = request.app[MAP_INFLIGHT]
+    try:
+        png, expires_at = await _compute_map_entry(request, parcel)
+        _store_map_cache(cache, key, png, expires_at)
+        return png
+    finally:
+        inflight.pop(key, None)
+
+
+async def render_map(request: web.Request, parcel: Parcel) -> bytes | None:
+    """Route map PNG for a parcel, cached until the parcel changes."""
+    bd = bot_data(request)
+    if bd.get("geocoder") is None or bd.get("map_renderer") is None:
+        return None
+    cache: OrderedDict[tuple[int, str, str], tuple[bytes | None, float]] = request.app[MAP_CACHE]
+    key = (parcel.user_id, parcel.tracking_number, str(parcel.last_change_at))
+    cached = cache.get(key)
+    if cached is not None and time.monotonic() < cached[1]:
+        cache.move_to_end(key)
+        return cached[0]
+    inflight: dict[tuple[int, str, str], asyncio.Future[bytes | None]] = request.app[MAP_INFLIGHT]
+    existing = inflight.get(key)
+    if existing is None:
+        existing = asyncio.create_task(_finish_map_entry(request, key, parcel))
+        inflight[key] = existing
+    return await asyncio.shield(existing)
 
 
 # --- import ----------------------------------------------------------------------
@@ -510,9 +563,15 @@ async def import_page(request: web.Request) -> web.StreamResponse:
 
 
 async def import_submit(request: web.Request) -> web.StreamResponse:
-    form = await request.post()
+    form = await read_post(request)
     upload = form.get("file")
-    data = upload.file.read() if isinstance(upload, web.FileField) else b""
+    if isinstance(upload, web.FileField):
+        try:
+            data = upload.file.read()
+        finally:
+            upload.file.close()
+    else:
+        data = b""
     if not data:
         return await page(request, "import.html", {"report": None, "error": "empty"}, status=400)
     try:
@@ -564,7 +623,7 @@ async def settings_view(request: web.Request) -> web.StreamResponse:
 
 
 async def settings_save(request: web.Request) -> web.StreamResponse:
-    form = await request.post()
+    form = await read_post(request)
     uid = user_id(request)
     await _settings(request).set_seller_mode(uid, form.get("seller_mode") == "on")
     shop = " ".join(str(form.get("shop_name") or "").split())[:_SHOP_NAME_MAX]
@@ -576,7 +635,7 @@ async def settings_save(request: web.Request) -> web.StreamResponse:
 
 
 async def token_create(request: web.Request) -> web.StreamResponse:
-    form = await request.post()
+    form = await read_post(request)
     name = " ".join(str(form.get("name") or "").split())[:_TOKEN_NAME_MAX] or "API"
     token = await web_repo(request).create_api_token(user_id(request), name)
     if token is None:
@@ -600,11 +659,12 @@ async def logout_everywhere(request: web.Request) -> web.StreamResponse:
 
 
 async def erase_account(request: web.Request) -> web.StreamResponse:
-    form = await request.post()
+    form = await read_post(request)
     if form.get("confirm") != "on":
         raise _redirect("/settings", msg="confirm_needed")
     uid = session(request).user_id
     await bot_data(request)["user_repo"].erase_user_data(uid)
+    _evict_map_cache(request, user_id=uid)
     logger.info("user %s erased their data from the web dashboard", uid)
     from parcel_tracker.web.auth import clear_session_cookie  # noqa: PLC0415
 

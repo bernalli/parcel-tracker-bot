@@ -113,3 +113,21 @@ def test_gate_registered_before_all_other_handlers() -> None:
     assert gate_calls[0].kwargs["group"] == AUTH_GATE_GROUP
     other_groups = [c.kwargs.get("group", 0) for c in app.add_handler.call_args_list[1:]]
     assert all(group > AUTH_GATE_GROUP for group in other_groups)
+
+
+async def test_stranger_dm_reply_is_rate_limited_and_group_is_silent() -> None:
+    ctx = _context()
+    first = _message_update(STRANGER)
+    second = _message_update(STRANGER)
+    with pytest.raises(ApplicationHandlerStop):
+        await authorization_gate(first, ctx)
+    with pytest.raises(ApplicationHandlerStop):
+        await authorization_gate(second, ctx)
+    first.message.reply_text.assert_awaited_once()
+    second.message.reply_text.assert_not_awaited()
+
+    group_msg = _message_update(777)
+    group_msg.message.chat = SimpleNamespace(type="group")
+    with pytest.raises(ApplicationHandlerStop):
+        await authorization_gate(group_msg, ctx)
+    group_msg.message.reply_text.assert_not_awaited()

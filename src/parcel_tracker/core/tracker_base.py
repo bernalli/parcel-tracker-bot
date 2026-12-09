@@ -6,11 +6,14 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import httpx
 
 from parcel_tracker.db.models import ShipmentStatus, TrackingEvent
+
+if TYPE_CHECKING:
+    from bs4 import Tag
 
 
 class FetchError(Enum):
@@ -75,6 +78,21 @@ def last_location_from(events: list[TrackingEvent]) -> str | None:
     return None
 
 
+def select_first(root: Tag, *selectors: str) -> Tag | None:
+    """Return the first matching element evaluating *selectors* in priority order.
+
+    ``BeautifulSoup.select_one("a, b")`` returns whichever selector matches earliest
+    in DOM order, allowing a positional fallback like ``td:nth-child(3)`` to shadow
+    a later semantic class such as ``.event-description``. Evaluating selectors one
+    at a time preserves caller priority.
+    """
+    for selector in selectors:
+        found = root.select_one(selector)
+        if found is not None:
+            return found
+    return None
+
+
 class AbstractTracker(ABC):
     """
     Base class for all tracker plugins.
@@ -84,10 +102,16 @@ class AbstractTracker(ABC):
     """
 
     name: ClassVar[str] = ""
+    backend_name: ClassVar[str | None] = None
     priority: ClassVar[int] = 0
     country_codes: ClassVar[list[str]] = []
     tracking_id_patterns: ClassVar[list[re.Pattern[str]]] = []
     url_patterns: ClassVar[list[re.Pattern[str]]] = []
+
+    @property
+    def is_configured(self) -> bool:
+        """True when this tracker has all required credentials/backends configured."""
+        return True
 
     def detect(self, tracking_id_or_url: str) -> bool:
         """Return True if this tracker can handle the given ID or URL."""

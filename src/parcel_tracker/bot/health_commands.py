@@ -12,6 +12,7 @@ from telegram.ext import ContextTypes
 
 from parcel_tracker.bot.roles import is_admin
 from parcel_tracker.i18n import _
+from parcel_tracker.observability.metrics import QUARANTINE_ACTIVE
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if state is None or state.total_checks == 0:
             lines.append(
                 _("{emoji} <code>{name}</code> — no data yet").format(
-                    emoji=_GREEN, name=tracker.name
+                    emoji=_GREEN, name=html.escape(tracker.name)
                 )
             )
             continue
@@ -64,7 +65,7 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         lines.append(
             _("{emoji} <code>{name}</code> {pct}% — {checks} checks{note}").format(
                 emoji=emoji,
-                name=tracker.name,
+                name=html.escape(tracker.name),
                 pct=pct,
                 checks=state.total_checks,
                 note=quarantine_note,
@@ -158,6 +159,7 @@ async def cmd_health_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     health_repo = context.bot_data["health_repo"]
     await health_repo.reset_tracker(name)
+    QUARANTINE_ACTIVE.labels(tracker=name).set(0)
     await update.message.reply_text(
         _(
             "✅ Reset done for tracker '<code>{name}</code>'.\nCleared counters and quarantine."

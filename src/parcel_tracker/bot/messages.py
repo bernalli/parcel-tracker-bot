@@ -3,17 +3,74 @@
 from __future__ import annotations
 
 import html
-from typing import TYPE_CHECKING
+import logging
+import re
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
+from telegram.error import BadRequest
 
 from parcel_tracker.i18n import _, _n
 
 if TYPE_CHECKING:
     from parcel_tracker.db.models import Parcel
 
+_logger = logging.getLogger(__name__)
+_TAG_RE = re.compile(r"<[^>]+>")
+_TELEGRAM_MAX_CHARS = 4096
+
 
 def esc(value: object) -> str:
     """HTML-escape an untrusted value for safe interpolation into parse_mode='HTML' text."""
     return html.escape(str(value), quote=False) if value is not None else ""
+
+
+def _visible_len(html_text: str) -> int:
+    """Length as Telegram counts it: tags stripped, entities decoded, UTF-16 units."""
+    plain = html.unescape(_TAG_RE.sub("", html_text))
+    return len(plain.encode("utf-16-le")) // 2
+
+
+def pack_html_chunks(
+    lines: Sequence[str], *, header: str | None = None, limit: int = _TELEGRAM_MAX_CHARS
+) -> list[str]:
+    """Pack HTML lines into chunks each under Telegram's 4096-char visible limit."""
+    chunks: list[list[str]] = [[]]
+    prefix = [header] if header else []
+    for line in lines:
+        current = chunks[-1]
+        candidate = "\n".join([*prefix, *current, line])
+        if current and _visible_len(candidate) > limit:
+            chunks.append([line])
+        else:
+            current.append(line)
+    return ["\n".join([*prefix, *group]) for group in chunks if group or prefix]
+
+
+async def reply_html_chunks(
+    reply_to: Any,
+    lines: Sequence[str],
+    *,
+    header: str | None = None,
+    reply_markup: Any = None,
+) -> None:
+    """Send ``lines`` as one or more HTML messages, attaching ``reply_markup`` to the last."""
+    chunks = pack_html_chunks(lines, header=header)
+    for idx, chunk in enumerate(chunks):
+        markup = reply_markup if idx == len(chunks) - 1 else None
+        await reply_to.reply_text(chunk, parse_mode="HTML", reply_markup=markup)
+
+
+async def safe_edit_text(query: Any, text: str, *, reply_markup: Any = None) -> None:
+    """Edit a callback message; ignore benign 'Message is not modified' errors."""
+    try:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="HTML")
+    except BadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        _logger.warning("Failed to edit callback message: %s", exc)
+    except Exception:  # noqa: BLE001 — tolerate edit failures on stale/deleted messages
+        _logger.exception("Failed to edit callback message")
 
 
 def welcome() -> str:
@@ -441,7 +498,10 @@ def parcel_detail_card(parcel: Parcel) -> str:
     if parcel.last_location:
         lines.append(f"📍 {esc(parcel.last_location)}")
     if parcel.last_event:
-        row = f"🛈 {esc(parcel.last_event)}"
+        ev_text = parcel.last_event
+        if len(ev_text) > 400:  # noqa: PLR2004
+            ev_text = ev_text[:399] + "…"
+        row = f"🛈 {esc(ev_text)}"
         when = fmt_event_time(parcel.last_event_time)
         if when:
             row += f" — <i>{esc(when)}</i>"
@@ -566,7 +626,7 @@ def web_login_link(url: str) -> str:
         "🌐 <b>Web dashboard</b>\n\n"
         '<a href="{url}">Open the dashboard</a>\n\n'
         "The link signs you in once and expires in 15 minutes. Don't share it."
-    ).format(url=esc(url))
+    ).format(url=html.escape(url, quote=True))
 
 
 def share_link(url: str) -> str:

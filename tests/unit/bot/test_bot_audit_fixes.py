@@ -233,3 +233,11 @@ async def test_health_detail_matches_mixed_case_plugin_names() -> None:
     )
     await cmd_health_detail(update, context)  # type: ignore[arg-type]
     health_repo.get_state.assert_awaited_once_with("AcmeExpress", "")
+
+
+async def test_prompt_helpers_escape_html_in_tracking_number() -> None:
+    from parcel_tracker.bot import messages
+
+    rendered = messages.prompt_rename_value("<bad&tn>")
+    assert "&lt;bad&amp;tn&gt;" in rendered
+    assert "<bad&tn>" not in rendered

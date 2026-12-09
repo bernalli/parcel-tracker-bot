@@ -198,3 +198,28 @@ async def test_admin_parcels_are_polled(tmp_path, admin_id: int) -> None:
     assert parcel is not None
     assert parcel.status is ShipmentStatus.IN_TRANSIT
     assert any(kw.get("chat_id") == admin_id for _n, kw in notifier.calls)
+
+
+async def test_seller_mode_honours_muted_delivered_pref(tmp_path) -> None:
+    from parcel_tracker.db.notification_repository import NotificationRepository
+    from parcel_tracker.notifier.preferences import CooldownConfig, NotificationPreferences
+
+    ctx, repo, tracker, notifier, settings, db = await _ctx(tmp_path)
+    notif_repo = NotificationRepository(db)
+    await notif_repo.set_pref(user_id=1, status_value=ShipmentStatus.DELIVERED.value, enabled=False)
+    ctx.bot_data["prefs"] = NotificationPreferences(notif_repo, CooldownConfig(minutes=0))
+    await settings.set_seller_mode(1, True)
+    await repo.create(Parcel(tracking_number="FAKE7", user_id=1, recipient="Ada"))
+    tracker.results["FAKE7"] = TrackingResult(
+        tracking_number="FAKE7",
+        found=True,
+        status=ShipmentStatus.DELIVERED,
+        last_event="Delivered",
+        events=[TrackingEvent(time="2026-10-09T09:00:00Z", description="Delivered")],
+    )
+    await check_updates(ctx)
+    assert "send_delivered_notice" not in notifier.names()
+    parcel = await repo.get_for_user("FAKE7", user_id=1)
+    assert parcel is not None
+    assert not parcel.is_active
+    assert parcel.delivered_at == NOW

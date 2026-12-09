@@ -46,7 +46,15 @@ def test_export_has_header_and_values() -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ['=HYPERLINK("http://evil","x")', "+39 333 1234567", "-fragile", "@SUM(A1)", "'=already"],
+    [
+        '=HYPERLINK("http://evil","x")',
+        "+39 333 1234567",
+        "-fragile",
+        "@SUM(A1)",
+        "'=already",
+        "\n=HYPERLINK()",
+        " =HYPERLINK()",
+    ],
 )
 def test_export_neutralises_formulas_and_import_restores_them(value: str) -> None:
     parcel = Parcel(tracking_number="RR123456785IT", user_id=1, recipient=value, notes=value)
@@ -145,3 +153,21 @@ async def test_import_report(tmp_db_path) -> None:
     stored = await repo.get_for_user("RR123456785IT", user_id=1)
     assert stored is not None
     assert stored.name == "Mug"
+
+
+async def test_import_counts_in_file_duplicates_and_preserves_quotes(tmp_db_path) -> None:
+    await init_schema(str(tmp_db_path))
+    repo = ParcelRepository(str(tmp_db_path))
+    data = (
+        b"tracking_number,name,notes\n"
+        b"RR123456785IT,'-A,First\n"
+        b"RR123456785IT,Dup,\n"
+        b'LX987654321CN,Lamp,"Say ""hi"", please"\n'
+    )
+    report = await import_csv(repo, user_id=1, data=data, max_active=10)
+    assert report.added == 2
+    assert report.duplicates == 1
+    assert report.invalid == 0
+    lamp = await repo.get_for_user("LX987654321CN", user_id=1)
+    assert lamp is not None
+    assert lamp.notes == 'Say "hi", please'

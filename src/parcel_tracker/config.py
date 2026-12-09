@@ -134,8 +134,9 @@ class Config:
             data_retention_days=_int_env("DATA_RETENTION_DAYS", 180, minimum=0),
             max_active_shipments=_int_env("MAX_ACTIVE_SHIPMENTS", 20, minimum=0),
             status_interval_overrides=_status_interval_overrides_env(),
-            database_path=os.getenv("DATABASE_PATH", "/app/data/bot.db"),
-            log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+            database_path=os.getenv("DATABASE_PATH", "/app/data/bot.db").strip()
+            or "/app/data/bot.db",
+            log_level=_log_level_env("LOG_LEVEL", "INFO"),
             log_format=os.getenv("LOG_FORMAT", "json").lower(),
             log_full_tracking_id=_bool_env("LOG_FULL_TRACKING_ID", False),
             default_language=os.getenv("DEFAULT_LANGUAGE", "en"),
@@ -207,6 +208,18 @@ def _public_url_env(key: str, default: str) -> str:
         return default
     if not raw.startswith(("http://", "https://")):
         raise ConfigError(f"{key} must start with http:// or https://, got: {raw!r}")
+    return raw
+
+
+_VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
+
+def _log_level_env(key: str, default: str) -> str:
+    raw = os.getenv(key, "").strip().upper() or default
+    if raw not in _VALID_LOG_LEVELS:
+        raise ConfigError(
+            f"{key} must be one of {', '.join(sorted(_VALID_LOG_LEVELS))}, got: {raw!r}"
+        )
     return raw
 
 

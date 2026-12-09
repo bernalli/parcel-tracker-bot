@@ -40,7 +40,9 @@ def fixtures_dir() -> Path:
 @pytest.fixture(autouse=True)
 def _reset_cooldowns(monkeypatch: pytest.MonkeyPatch) -> None:
     """Per-user cooldowns are module state; give every test a clean slate."""
-    from parcel_tracker.bot import throttle
+    from parcel_tracker.bot import auth_gate, throttle
 
+    auth_gate._UNAUTH_REPLIED.clear()
     monkeypatch.setattr(throttle, "CHECKALL", throttle.Cooldown(throttle.CHECKALL_COOLDOWN_S))
     monkeypatch.setattr(throttle, "REFRESH", throttle.Cooldown(throttle.REFRESH_COOLDOWN_S))
+    monkeypatch.setattr(throttle, "MAP_RENDER", throttle.Cooldown(throttle.MAP_COOLDOWN_S))

@@ -175,21 +175,23 @@ async def reconcile_delivered_backlog(bot_data: dict[str, Any]) -> int:
         return 0
     now: Callable[[], datetime] = bot_data.get("now", _now_default)
     settings = bot_data.get("settings")
+    prefs = bot_data.get("prefs")
     parcels = await parcel_repo.list_active_delivered_unstamped()
     healed = 0
     for listed in parcels:
         async with _parcel_check_lock(listed.user_id, listed.tracking_number):
-            if await _reconcile_one(listed, parcel_repo, notifier, now, settings):
+            if await _reconcile_one(listed, parcel_repo, notifier, now, settings, prefs):
                 healed += 1
     return healed
 
 
-async def _reconcile_one(
+async def _reconcile_one(  # noqa: PLR0913
     listed: Parcel,
     parcel_repo: ParcelRepository,
     notifier: TelegramNotifier,
     now: Callable[[], datetime],
     settings: Any | None,
+    prefs: Any | None = None,
 ) -> bool:
     """Heal one unstamped Delivered parcel; caller holds its check lock.
 
@@ -213,6 +215,7 @@ async def _reconcile_one(
             location=parcel.last_location,
             now=now,
             settings=settings,
+            prefs=prefs,
         )
     except Exception:  # noqa: BLE001 — one bad send must not abort the sweep
         # Leave delivered_at unset so the next sweep retries this parcel; a
@@ -317,6 +320,7 @@ async def _flush_one(  # noqa: PLR0913
             location=parcel.last_location,
             now=now,
             settings=settings,
+            prefs=prefs,
             stamp=parcel.delivered_at is None,
         )
         await parcel_repo.mark_notified([row_id for row_id, _ev in unnotified])
@@ -668,29 +672,37 @@ async def _announce_delivered(  # noqa: PLR0913
     location: str | None,
     now: Callable[[], datetime],
     settings: Any | None,
+    prefs: Any | None = None,
     stamp: bool = True,
 ) -> None:
     """Run the delivery lifecycle for one parcel.
 
     By default the user receives the parcel, so they are asked to confirm receipt
     (Yes/No) and the parcel stays active until they answer. In seller mode the
-    parcel went to a customer: the seller gets a delivered notice and the parcel
-    is archived at once. The message goes out first; if it raises, nothing is
-    stamped and the per-tick sweeps retry it.
+    parcel went to a customer: the seller gets a delivered notice (unless they
+    muted Delivered notifications) and the parcel is archived at once. The message
+    goes out first; if it raises, nothing is stamped and the per-tick sweeps
+    retry it.
     """
     if settings is not None and await settings.seller_mode(user_id):
-        try:
-            await notifier.send_delivered_notice(
-                chat_id=user_id,
-                tracking_number=parcel.tracking_number,
-                parcel_name=parcel.name,
-                recipient=parcel.recipient,
-                location=location,
-            )
-        except Forbidden:
-            logger.info(
-                "user %s blocked the bot; archiving %s silently", user_id, parcel.tracking_number
-            )
+        send_notice = prefs is None or await prefs.is_status_enabled(
+            user_id, ShipmentStatus.DELIVERED
+        )
+        if send_notice:
+            try:
+                await notifier.send_delivered_notice(
+                    chat_id=user_id,
+                    tracking_number=parcel.tracking_number,
+                    parcel_name=parcel.name,
+                    recipient=parcel.recipient,
+                    location=location,
+                )
+            except Forbidden:
+                logger.info(
+                    "user %s blocked the bot; archiving %s silently",
+                    user_id,
+                    parcel.tracking_number,
+                )
         if stamp:
             await parcel_repo.set_delivered(parcel.tracking_number, now(), user_id=user_id)
         await parcel_repo.deactivate(parcel.tracking_number, user_id=user_id)
@@ -721,13 +733,14 @@ async def _handle_delivered_transition(  # noqa: PLR0913
     location: str | None,
     now: Callable[[], datetime],
     settings: Any | None = None,
+    prefs: Any | None = None,
 ) -> None:
     """On Delivered: stamp delivered_at and run the delivery lifecycle (see above).
 
-    The confirmation prompt is a lifecycle action, not a routine notification: it is
-    ALWAYS sent regardless of the user's DELIVERED notification preference, so a
-    user who muted "Delivered" updates can still confirm/archive and the parcel does
-    not linger active forever.
+    The buyer confirmation prompt is a lifecycle action, not a routine
+    notification: it is ALWAYS sent regardless of the user's DELIVERED
+    notification preference, so a user who muted "Delivered" updates can still
+    confirm/archive and the parcel does not linger active forever.
     """
     await _announce_delivered(
         parcel=parcel,
@@ -737,6 +750,7 @@ async def _handle_delivered_transition(  # noqa: PLR0913
         location=location,
         now=now,
         settings=settings,
+        prefs=prefs,
     )
 
 
@@ -750,6 +764,7 @@ async def _reprompt_delivered(  # noqa: PLR0913
     unnotified_ids: list[int],
     now: Callable[[], datetime],
     settings: Any | None = None,
+    prefs: Any | None = None,
 ) -> None:
     """Re-send the confirm/archive prompt for an already Delivered parcel.
 
@@ -764,6 +779,7 @@ async def _reprompt_delivered(  # noqa: PLR0913
         location=location,
         now=now,
         settings=settings,
+        prefs=prefs,
         stamp=parcel.delivered_at is None,
     )
     await parcel_repo.mark_notified(unnotified_ids)
@@ -786,8 +802,8 @@ async def _maybe_render_map(
     waypoints = build_route_waypoints(history, geocoder)
     if not waypoints:
         return None
-    desc = new_events[-1].description if new_events else None
-    carrier = new_events[-1].carrier if new_events else None
+    desc = new_events[-1].description if new_events else history[0].description
+    carrier = new_events[-1].carrier if new_events else history[0].carrier
     mode = infer_transport_mode(carrier, desc)
     try:
         return await asyncio.to_thread(map_renderer.render_route, waypoints, mode=mode)
@@ -857,6 +873,58 @@ async def _notify(  # noqa: PLR0913
         await parcel_repo.mark_notified(list(event_ids.values()))
 
 
+async def _is_quarantined_for(
+    health: HealthManager, tracker_name: str, backend: str, tracking_number: str
+) -> bool:
+    if await health.is_quarantined(tracker_name, tracking_number):
+        return True
+    if backend != tracker_name:
+        return bool(await health.is_quarantined(backend, tracking_number))
+    return False
+
+
+async def _record_quarantined_skip(
+    health: HealthManager, tracker_name: str, tracking_number: str
+) -> None:
+    logger.debug("Skipping %s/%s — quarantined", tracker_name, tracking_number)
+    tracker_down = await health.is_tracker_quarantined(tracker_name)
+    QUARANTINE_ACTIVE.labels(tracker=tracker_name).set(1 if tracker_down else 0)
+    CHECK_TOTAL.labels(tracker=tracker_name, outcome="quarantined").inc()
+
+
+async def _record_failure_and_gauge(
+    health: HealthManager, tracker_name: str, tracking_number: str
+) -> None:
+    await health.record_failure(tracker_name, tracking_number)
+    if await health.is_tracker_quarantined(tracker_name):
+        QUARANTINE_ACTIVE.labels(tracker=tracker_name).set(1)
+
+
+async def _record_backend_outcome(
+    health: HealthManager, tracker_name: str, backend: str, tracking_number: str, *, success: bool
+) -> None:
+    if success:
+        await health.record_success(tracker_name, tracking_number)
+        if backend != tracker_name:
+            await health.record_success(backend, tracking_number)
+            if not await health.is_tracker_quarantined(backend):
+                QUARANTINE_ACTIVE.labels(tracker=backend).set(0)
+        return
+    await _record_failure_and_gauge(health, tracker_name, tracking_number)
+    if backend != tracker_name:
+        await _record_failure_and_gauge(health, backend, tracking_number)
+
+
+def _tracker_backend(tracker: AbstractTracker) -> str:
+    raw = getattr(tracker, "backend_name", None)
+    return raw if isinstance(raw, str) and raw else tracker.name
+
+
+def _tracker_configured(tracker: AbstractTracker) -> bool:
+    val = getattr(tracker, "is_configured", True)
+    return val if isinstance(val, bool) else True
+
+
 async def _fetch_first(
     matches: list[AbstractTracker],
     tracking_number: str,
@@ -867,42 +935,38 @@ async def _fetch_first(
     """Try ``matches`` in priority order; return (first found result, attempted any)."""
     final_result: TrackingResult | None = None
     attempted = False
+    tried_backends: set[str] = set()
+    configured = [t for t in matches if _tracker_configured(t)]
 
-    for tracker in matches:
-        if await health.is_quarantined(tracker.name, tracking_number):
-            logger.debug(
-                "Skipping %s/%s — quarantined",
-                tracker.name,
-                tracking_number,
-            )
-            # The gauge reports the tracker-wide circuit, not this one shipment.
-            tracker_down = await health.is_tracker_quarantined(tracker.name)
-            QUARANTINE_ACTIVE.labels(tracker=tracker.name).set(1 if tracker_down else 0)
-            CHECK_TOTAL.labels(tracker=tracker.name, outcome="quarantined").inc()
+    for tracker in configured:
+        backend = _tracker_backend(tracker)
+        if backend in tried_backends:
+            continue
+        if await _is_quarantined_for(health, tracker.name, backend, tracking_number):
+            await _record_quarantined_skip(health, tracker.name, tracking_number)
+            continue
+
+        QUARANTINE_ACTIVE.labels(tracker=tracker.name).set(0)
+        await rate_limiter.acquire(backend)
+        if await _is_quarantined_for(health, tracker.name, backend, tracking_number):
+            await _record_quarantined_skip(health, tracker.name, tracking_number)
             continue
 
         attempted = True
-        QUARANTINE_ACTIVE.labels(tracker=tracker.name).set(0)
-        await rate_limiter.acquire(tracker.name)
-
+        tried_backends.add(backend)
         try:
             with CHECK_LATENCY_SECONDS.labels(tracker=tracker.name).time():
                 result = await tracker.fetch(tracking_number)
         except Exception as exc:  # noqa: BLE001 (instrumentation)
-            logger.warning(
-                "Tracker %s failed for %s: %s",
-                tracker.name,
-                tracking_number,
-                exc,
-            )
+            logger.warning("Tracker %s failed for %s: %s", tracker.name, tracking_number, exc)
             CHECK_TOTAL.labels(tracker=tracker.name, outcome="failure").inc()
-            await health.record_failure(tracker.name, tracking_number)
+            await _record_backend_outcome(
+                health, tracker.name, backend, tracking_number, success=False
+            )
             continue
 
         if not result.found:
             if result.error_kind is FetchError.RATE_LIMITED:
-                # Our quota, not the carrier's health: no quarantine strike, and no
-                # fallback either (it would only spend another tracker's quota).
                 CHECK_TOTAL.labels(tracker=tracker.name, outcome="rate_limited").inc()
                 break
             if result.error_kind is FetchError.NOT_FOUND:
@@ -910,15 +974,15 @@ async def _fetch_first(
                 await health.record_not_found(tracker.name, tracking_number)
                 continue
             CHECK_TOTAL.labels(tracker=tracker.name, outcome="failure").inc()
-            await health.record_failure(tracker.name, tracking_number)
+            await _record_backend_outcome(
+                health, tracker.name, backend, tracking_number, success=False
+            )
             if result.error_kind is FetchError.TRANSIENT:
-                # HttpClient already retried with back-off; try again next cycle
-                # instead of falling through to the fallback tracker.
                 break
             continue
 
         CHECK_TOTAL.labels(tracker=tracker.name, outcome="success").inc()
-        await health.record_success(tracker.name, tracking_number)
+        await _record_backend_outcome(health, tracker.name, backend, tracking_number, success=True)
         final_result = result
         break
     return final_result, attempted
@@ -999,9 +1063,10 @@ async def _check_one_unlocked(  # noqa: PLR0913, C901
 
     Batch callers (asyncio.gather) ignore the return value — backward compatible.
     """
-    matches = detector.detect(parcel.tracking_number)
+    matches = [t for t in detector.detect(parcel.tracking_number) if _tracker_configured(t)]
     if not matches:
-        logger.debug("No tracker matches for %s", parcel.tracking_number)
+        logger.debug("No configured tracker matches for %s", parcel.tracking_number)
+        await parcel_repo.set_last_check_at(parcel.tracking_number, now(), user_id=user_id)
         return "no_tracker"
 
     final_result, attempted = await _fetch_first(
@@ -1064,6 +1129,7 @@ async def _check_one_unlocked(  # noqa: PLR0913, C901
             location=final_result.last_location,
             now=now,
             settings=settings,
+            prefs=prefs,
         )
         await parcel_repo.mark_notified(unnotified_ids)
         return "delivered"
@@ -1082,6 +1148,7 @@ async def _check_one_unlocked(  # noqa: PLR0913, C901
             unnotified_ids=unnotified_ids,
             now=now,
             settings=settings,
+            prefs=prefs,
         )
         return "delivered"
 

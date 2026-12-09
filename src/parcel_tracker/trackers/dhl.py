@@ -20,6 +20,7 @@ from parcel_tracker.core.tracker_base import (
     classify_exception,
     classify_status,
     last_location_from,
+    select_first,
 )
 from parcel_tracker.db.models import ShipmentStatus, TrackingEvent
 
@@ -83,15 +84,18 @@ class DhlTracker(AbstractTracker):
 
         events: list[TrackingEvent] = []
         for event_el in soup.select(".event, .shipment-event"):
-            time_el = event_el.select_one(".time, .event-time")
-            desc_el = event_el.select_one(".description, .event-description")
-            loc_el = event_el.select_one(".location, .event-location")
+            time_el = select_first(event_el, ".time", ".event-time")
+            desc_el = select_first(event_el, ".description", ".event-description")
+            loc_el = select_first(event_el, ".location", ".event-location")
             if not desc_el:
+                continue
+            description = desc_el.get_text(strip=True)
+            if not description:
                 continue
             events.append(
                 TrackingEvent(
                     time=time_el.get_text(strip=True) if time_el else "",
-                    description=desc_el.get_text(strip=True),
+                    description=description,
                     location=loc_el.get_text(strip=True) if loc_el else None,
                     carrier="DHL",
                 )
@@ -100,7 +104,7 @@ class DhlTracker(AbstractTracker):
         if not events:
             return TrackingResult(tracking_number=tracking_id, found=False, carrier_name="DHL")
 
-        status_el = soup.select_one(".status, .tracking-status")
+        status_el = select_first(soup, ".status", ".tracking-status")
         status_raw = status_el.get_text(strip=True).lower() if status_el else ""
         status = self._map_status(status_raw)
 

@@ -13,6 +13,7 @@ from collections.abc import Callable, Hashable
 
 CHECKALL_COOLDOWN_S = 60.0
 REFRESH_COOLDOWN_S = 20.0
+MAP_COOLDOWN_S = 5.0
 
 
 class Cooldown:
@@ -37,3 +38,4 @@ class Cooldown:
 
 CHECKALL = Cooldown(CHECKALL_COOLDOWN_S)
 REFRESH = Cooldown(REFRESH_COOLDOWN_S)
+MAP_RENDER = Cooldown(MAP_COOLDOWN_S)

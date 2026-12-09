@@ -49,6 +49,7 @@ from parcel_tracker.bot.notify_commands import (
     cmd_notify_dispatch,  # noqa: F401  (lazy lookup target)
 )
 from parcel_tracker.bot.parcel_commands import (
+    _active_limit_reached,
     added_message,
     cmd_checkall,  # noqa: F401  (lazy lookup target)
     cmd_events,  # noqa: F401  (lazy lookup target)
@@ -75,8 +76,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _back_keyboard(callback_data: str = "nav:main") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(_("⬅️ Back"), callback_data=callback_data)]])
+
+
 def _back_only_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton(_("⬅️ Back"), callback_data="nav:main")]])
+    return _back_keyboard()
 
 
 def _is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -88,10 +93,19 @@ def _is_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
 
 async def _edit(query: Any, text: str, reply_markup: InlineKeyboardMarkup | None) -> None:
     """Edit the callback message; tolerate Telegram 'message is not modified' errors."""
-    try:
-        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode="HTML")
-    except Exception:  # noqa: BLE001 — tolerate any edit failure (e.g. message unchanged)
-        logger.exception("Failed to edit callback message")
+    await messages.safe_edit_text(query, text, reply_markup=reply_markup)
+
+
+def _private_prompt_chat_id(query: Any) -> tuple[bool, int | None]:
+    """Return (is_private_or_headless, chat_id) for guided text-input prompts."""
+    from telegram.constants import ChatType  # noqa: PLC0415
+
+    chat = getattr(getattr(query, "message", None), "chat", None)
+    if chat is None:
+        return True, None
+    if getattr(chat, "type", ChatType.PRIVATE) != ChatType.PRIVATE:
+        return False, None
+    return True, getattr(chat, "id", None)
 
 
 # --- nav:* handlers --------------------------------------------------------
@@ -105,13 +119,15 @@ async def _nav_main(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _edit(query, messages.menu_header(), main_menu(is_admin=is_admin))
 
 
-async def _show_picker(
+async def _show_picker(  # noqa: PLR0913
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     action: str,
     *,
     title: str,
     extra_rows: list[list[InlineKeyboardButton]] | None = None,
+    page: int = 0,
+    page_action: str | None = None,
 ) -> None:
     from parcel_tracker.bot.keyboards import parcel_picker_keyboard  # noqa: PLC0415
 
@@ -121,10 +137,18 @@ async def _show_picker(
         return
     repo = context.bot_data["parcel_repo"]
     parcels = await repo.list_active_for_user(user_id=user.id)
-    await _edit(query, title, parcel_picker_keyboard(parcels, action, extra_rows=extra_rows))
+    await _edit(
+        query,
+        title,
+        parcel_picker_keyboard(
+            parcels, action, extra_rows=extra_rows, page=page, page_action=page_action
+        ),
+    )
 
 
-async def _nav_parcels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _nav_parcels(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, page: int = 0
+) -> None:
     # My-parcels view: the clickable parcel picker plus a force-scan-all action
     # (the scheduler also runs every 30 min; this lets the user trigger it now).
     footer = [
@@ -136,7 +160,13 @@ async def _nav_parcels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         [InlineKeyboardButton(_("⬅️ Back"), callback_data="nav:main")],
     ]
     await _show_picker(
-        update, context, "open", title=messages.menu_section_parcels(), extra_rows=footer
+        update,
+        context,
+        "open",
+        title=messages.menu_section_parcels(),
+        extra_rows=footer,
+        page=page,
+        page_action="nav:parcels",
     )
 
 
@@ -160,8 +190,10 @@ async def _nav_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await _edit(query, messages.menu_section_admin(), admin_submenu())
 
 
-async def _nav_maps(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _show_picker(update, context, "map", title=messages.menu_maps_title())
+async def _nav_maps(update: Update, context: ContextTypes.DEFAULT_TYPE, *, page: int = 0) -> None:
+    await _show_picker(
+        update, context, "map", title=messages.menu_maps_title(), page=page, page_action="nav:maps"
+    )
 
 
 async def _nav_cleanup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -289,18 +321,28 @@ async def _action_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not await _admin_gate(update, context):
         return
     query = update.callback_query
-    set_pending(context, "adduser")
+    ok_chat, chat_id = _private_prompt_chat_id(query)
+    if not ok_chat:
+        if query is not None:
+            await _edit(query, messages.private_chat_only(), _back_only_keyboard())
+        return
+    set_pending(context, "adduser", chat_id=chat_id)
     if query is not None:
-        await _edit(query, messages.prompt_adduser_value(), _back_only_keyboard())
+        await _edit(query, messages.prompt_adduser_value(), _back_keyboard("action:users"))
 
 
 async def _action_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await _admin_gate(update, context):
         return
     query = update.callback_query
-    set_pending(context, "revoke")
+    ok_chat, chat_id = _private_prompt_chat_id(query)
+    if not ok_chat:
+        if query is not None:
+            await _edit(query, messages.private_chat_only(), _back_only_keyboard())
+        return
+    set_pending(context, "revoke", chat_id=chat_id)
     if query is not None:
-        await _edit(query, messages.prompt_revoke_value(), _back_only_keyboard())
+        await _edit(query, messages.prompt_revoke_value(), _back_keyboard("action:users"))
 
 
 async def _action_forgetme_do(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -390,19 +432,18 @@ async def _refresh_parcel(
     user = update.effective_user
     if query is None or user is None:
         return
+    repo = context.bot_data["parcel_repo"]
+    parcel = await repo.get_for_user(tracking_number, user_id=user.id)
+    if parcel is None:
+        await _edit(query, messages.parcel_not_found(tracking_number), _back_only_keyboard())
+        return
     key = (user.id, tracking_number)
     if key in _REFRESH_IN_FLIGHT:
         return  # the message already shows "checking…"
     from parcel_tracker.bot import throttle  # noqa: PLC0415
 
-    wait = throttle.REFRESH.wait_seconds(key)
+    wait = throttle.REFRESH.wait_seconds(user.id)
     if wait:
-        parcel = await context.bot_data["parcel_repo"].get_for_user(
-            tracking_number, user_id=user.id
-        )
-        if parcel is None:
-            await _edit(query, messages.parcel_not_found(tracking_number), _back_only_keyboard())
-            return
         await _edit(
             query,
             messages.try_again_in(wait) + "\n\n" + messages.parcel_detail_card(parcel),
@@ -417,7 +458,6 @@ async def _refresh_parcel(
         )
     finally:
         _REFRESH_IN_FLIGHT.discard(key)
-    repo = context.bot_data["parcel_repo"]
     parcel = await repo.get_for_user(tracking_number, user_id=user.id)
     if outcome is None or parcel is None:
         await _edit(query, messages.parcel_not_found(tracking_number), _back_only_keyboard())
@@ -484,35 +524,49 @@ async def _open_parcel(
     )
 
 
+async def _handle_parcel_skipname(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, tracking_number: str
+) -> None:
+    _clear_name_pending_if_matching(context, tracking_number)
+    query = update.callback_query
+    if query is not None:
+        await _edit(query, added_message(tracking_number, context), None)
+
+
+async def _handle_parcel_rename(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, tracking_number: str
+) -> None:
+    query = update.callback_query
+    ok_chat, chat_id = _private_prompt_chat_id(query)
+    if not ok_chat:
+        if query is not None:
+            await _edit(query, messages.private_chat_only(), _back_only_keyboard())
+        return
+    set_pending(context, "rename", chat_id=chat_id, tn=tracking_number)
+    if query is not None:
+        await _edit(
+            query,
+            messages.prompt_rename_value(tracking_number),
+            _back_keyboard(f"parcel:open:{tracking_number}"),
+        )
+
+
 async def _handle_parcel(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     action: str,
     tracking_number: str,
 ) -> None:
-    if action == "skipname":
-        _clear_name_pending_if_matching(context, tracking_number)
-        query = update.callback_query
-        if query is not None:
-            await _edit(query, added_message(tracking_number, context), None)
-        return
-    if action == "rename":
-        set_pending(context, "rename", tn=tracking_number)
-        query = update.callback_query
-        if query is not None:
-            await _edit(query, messages.prompt_rename_value(tracking_number), _back_only_keyboard())
-        return
-    if action == "open":
-        await _open_parcel(update, context, tracking_number)
-        return
-    if action == "refresh":
-        await _refresh_parcel(update, context, tracking_number)
-        return
-    if action == "share":
-        await share_parcel(update, context, tracking_number)
-        return
-    if action == "details":
-        await show_details_menu(update, context, tracking_number)
+    direct = {
+        "skipname": _handle_parcel_skipname,
+        "rename": _handle_parcel_rename,
+        "open": _open_parcel,
+        "refresh": _refresh_parcel,
+        "share": share_parcel,
+        "details": show_details_menu,
+    }.get(action)
+    if direct is not None:
+        await direct(update, context, tracking_number)
         return
     handler = _get_parcel_handler(action)
     if handler is None:
@@ -543,6 +597,13 @@ async def _dispatch_nav(
     handler = _NAV_HANDLERS.get(section)
     if handler is None:
         logger.debug("Unknown nav section: %s", section)
+        return
+    if section in ("parcels", "maps") and len(parts) >= 3:  # noqa: PLR2004
+        try:
+            page = max(0, int(parts[2]))
+        except ValueError:
+            page = 0
+        await handler(update, context, page=page)  # type: ignore[call-arg]
         return
     await handler(update, context)
 
@@ -597,6 +658,11 @@ async def _dispatch_confirm(
         await repo.deactivate(tracking_number, user_id=user_id)
         await _edit(query, messages.delivered_archived(tracking_number), None)
     elif action == "no":
+        if not parcel.is_active:
+            limit = await _active_limit_reached(context, user_id)
+            if limit is not None:
+                await _edit(query, messages.max_active_reached(limit), None)
+                return
         await repo.set_disputed(tracking_number, True, user_id=user_id)
         await repo.reactivate(tracking_number, user_id=user_id)
         await _edit(query, messages.delivery_kept_tracking(tracking_number), None)

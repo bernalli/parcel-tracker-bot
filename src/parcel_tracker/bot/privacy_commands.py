@@ -43,4 +43,4 @@ async def erase_my_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if context.user_data is not None:
         context.user_data.clear()  # drop any pending guided input too
     await context.bot_data["user_repo"].erase_user_data(user.id)
-    await query.edit_message_text(messages.forgetme_done(), parse_mode="HTML")
+    await messages.safe_edit_text(query, messages.forgetme_done())

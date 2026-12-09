@@ -207,9 +207,9 @@ class TelegramNotifier:
         ]
         if last_event:
             lines.append("")
-            lines.append(f"📍 {messages.esc(last_event.description)}")
+            lines.append(f"📍 {messages.esc(_clip(last_event.description, 400))}")
             if last_event.location:
-                lines.append(f"   {messages.esc(last_event.location)}")
+                lines.append(f"   {messages.esc(_clip(last_event.location, 120))}")
             if last_event.time:
                 lines.append(f"   <i>{messages.esc(fmt_event_time(last_event.time))}</i>")
 
