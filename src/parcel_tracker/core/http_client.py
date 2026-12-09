@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import ipaddress
 import random
 import re
 import socket
-from collections.abc import Awaitable, Callable
+import zlib
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, TypeAlias
 
+import httpcore
 import httpx
 
 from parcel_tracker.core.retry_policy import RetryProfile, RetryProfileConfig, send_with_retry
@@ -57,9 +60,16 @@ def _decoded_once(build: _ResponseBuilder) -> _ResponseBuilder:
         response: httpx.Response, body: bytearray, request: httpx.Request
     ) -> httpx.Response:
         if "Content-Encoding" in response.headers:
-            response.headers = response.headers.copy()
-            del response.headers["Content-Encoding"]
-            response.headers.pop("Content-Length", None)
+            headers = response.headers.copy()
+            del headers["Content-Encoding"]
+            headers.pop("Content-Length", None)
+            response = httpx.Response(
+                status_code=response.status_code,
+                headers=headers,
+                request=request,
+                extensions=response.extensions,
+                history=response.history,
+            )
         return build(response, body, request)
 
     return wrapper
@@ -78,12 +88,12 @@ def _buffered_response(
     body : bytearray
         Its decoded body, within the size cap.
     request : httpx.Request
-        The request that produced it.
+        The final request that produced it.
 
     Returns
     -------
     httpx.Response
-        A fully-read response with the same status, headers and extensions.
+        A fully-read response with the same status, headers, history and extensions.
     """
     return httpx.Response(
         status_code=response.status_code,
@@ -91,6 +101,7 @@ def _buffered_response(
         content=bytes(body),
         request=request,
         extensions=response.extensions,
+        history=response.history,
     )
 
 
@@ -100,6 +111,25 @@ class ResponseTooLargeError(httpx.RequestError):
 
 class UnsafeRedirectError(httpx.RequestError):
     """Raised when a carrier redirects to a non-public host or downgrades to plain HTTP."""
+
+
+_SENSITIVE_REDIRECT_HEADERS = ("authorization", "dhl-api-key", "17token", "x-api-key")
+
+
+class _BlockedAddressError(Exception):
+    """Raised internally when DNS resolves to a non-public IP address."""
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True when ``ip`` is globally routable (excluding multicast/reserved/mapped-private)."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_public_ip(ip.ipv4_mapped)
+    return (
+        ip.is_global
+        and not ip.is_multicast
+        and not ip.is_unspecified
+        and not ip.is_reserved
+    )
 
 
 def _redirect_problem(source: httpx.URL, target: httpx.URL) -> str | None:
@@ -112,7 +142,7 @@ def _redirect_problem(source: httpx.URL, target: httpx.URL) -> str | None:
     if host == "localhost" or host.endswith(".localhost"):
         return "loopback host"
     ip = _literal_ip(host)
-    if ip is not None and not ip.is_global:
+    if ip is not None and not _is_public_ip(ip):
         return "non-public address"
     return None
 
@@ -127,8 +157,9 @@ def _literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
     getaddrinfo but are rejected by ``ipaddress``; ``inet_aton`` reads them the
     way the resolver will.
     """
+    cleaned = host.strip("[]").split("%", 1)[0]
     try:
-        return ipaddress.ip_address(host.strip("[]"))
+        return ipaddress.ip_address(cleaned)
     except ValueError:
         pass
     if _LOOSE_IPV4.fullmatch(host):
@@ -139,17 +170,208 @@ def _literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
     return None
 
 
+def _origin(url: httpx.URL) -> tuple[str, str, int]:
+    default_port = 443 if url.scheme == "https" else 80
+    return (url.scheme, url.host.lower(), url.port or default_port)
+
+
+async def _on_request(request: httpx.Request) -> None:
+    """Strip sensitive auth/API-key headers if a redirect crossed origins."""
+    origin = _origin(request.url)
+    initial = request.extensions.get("_initial_origin")
+    if initial is None:
+        request.extensions = {**request.extensions, "_initial_origin": origin}
+        return
+    if origin != initial:
+        for name in _SENSITIVE_REDIRECT_HEADERS:
+            request.headers.pop(name, None)
+
+
 async def _check_redirect(response: httpx.Response) -> None:
     """Response hook: refuse redirects that would reach internal services."""
     if not response.has_redirect_location:
         return
-    target = response.request.url.join(response.headers["Location"])
+    try:
+        target = response.request.url.join(response.headers["Location"])
+    except httpx.InvalidURL as exc:
+        raise UnsafeRedirectError(
+            f"refusing malformed redirect ({exc})",
+            request=response.request,
+        ) from exc
     problem = _redirect_problem(response.request.url, target)
     if problem:
         raise UnsafeRedirectError(
             f"refusing redirect to {target.scheme}://{target.host} ({problem})",
             request=response.request,
         )
+
+
+async def _resolve_public_ips(host: str, port: int) -> list[str]:
+    """Resolve ``host`` once and ensure every returned address is globally routable."""
+    literal = _literal_ip(host)
+    if literal is not None:
+        if not _is_public_ip(literal):
+            raise _BlockedAddressError(f"refusing non-public address {host}")
+        return [str(literal)]
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise httpcore.ConnectError(str(exc)) from exc
+    ips: list[str] = []
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        addr = str(sockaddr[0])
+        ip = _literal_ip(addr)
+        if ip is None or not _is_public_ip(ip):
+            raise _BlockedAddressError(f"refusing non-public address for {host}")
+        if addr not in ips:
+            ips.append(addr)
+    if not ips:
+        raise httpcore.ConnectError(f"no addresses resolved for {host}")
+    return ips
+
+
+class _SafeAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Network backend that validates resolved IPs before opening TCP sockets."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+        self._inner = inner or httpcore.AsyncNetworkBackend()
+        if type(self._inner) is httpcore.AsyncNetworkBackend:
+            from httpcore._backends.auto import AutoBackend  # noqa: PLC0415
+
+            self._inner = AutoBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,  # noqa: ASYNC109 — httpcore AsyncNetworkBackend API
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        ips = await _resolve_public_ips(host, port)
+        last_exc: Exception | None = None
+        for ip_addr in ips:
+            try:
+                return await self._inner.connect_tcp(
+                    ip_addr,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last_exc = exc
+        assert last_exc is not None  # noqa: S101 — ips is non-empty
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,  # noqa: ASYNC109 — httpcore AsyncNetworkBackend API
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise _BlockedAddressError("refusing unix socket connection")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _SafeAsyncTransport(httpx.AsyncHTTPTransport):
+    """HTTP transport with DNS-rebinding/SSRF guard at socket connect time."""
+
+    def __init__(self, *, limits: httpx.Limits) -> None:
+        super().__init__(limits=limits)
+        if isinstance(self._pool, httpcore.AsyncConnectionPool):
+            self._pool = httpcore.AsyncConnectionPool(
+                ssl_context=self._pool._ssl_context,
+                max_connections=limits.max_connections,
+                max_keepalive_connections=limits.max_keepalive_connections,
+                keepalive_expiry=limits.keepalive_expiry,
+                network_backend=_SafeAsyncNetworkBackend(),
+            )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            return await super().handle_async_request(request)
+        except _BlockedAddressError as exc:
+            raise UnsafeRedirectError(str(exc), request=request) from exc
+
+
+def _decompress_bounded(
+    decompressor: Any,
+    chunk: bytes,
+    body: bytearray,
+    max_bytes: int,
+    request: httpx.Request,
+) -> bool:
+    """Decompress ``chunk`` into ``body``; return True if zlib hit EOF."""
+    buf = chunk
+    while buf:
+        remaining = max_bytes - len(body)
+        piece = decompressor.decompress(buf, max_length=remaining + 1)
+        body += piece
+        if len(body) > max_bytes:
+            raise ResponseTooLargeError(f"response exceeds {max_bytes} bytes", request=request)
+        if decompressor.eof:
+            return True
+        buf = decompressor.unconsumed_tail
+    return False
+
+
+async def _read_zlib_capped(
+    response: httpx.Response,
+    max_bytes: int,
+    *,
+    wbits: int,
+    allow_raw_deflate: bool = False,
+) -> bytearray:
+    """Stream raw bytes through a bounded zlib decoder to block zip-bomb amplification."""
+    body = bytearray()
+    dec = zlib.decompressobj(wbits)
+    saw_data = False
+    first_chunk = True
+    try:
+        async for chunk in response.aiter_raw():
+            if not chunk:
+                continue
+            saw_data = True
+            buf = chunk
+            while buf:
+                try:
+                    hit_eof = _decompress_bounded(dec, buf, body, max_bytes, response.request)
+                except zlib.error:
+                    if first_chunk and allow_raw_deflate:
+                        allow_raw_deflate = False
+                        dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                        hit_eof = _decompress_bounded(dec, buf, body, max_bytes, response.request)
+                    else:
+                        raise
+                first_chunk = False
+                if hit_eof and dec.unused_data:
+                    buf = dec.unused_data
+                    dec = zlib.decompressobj(wbits)
+                else:
+                    buf = b""
+        if saw_data:
+            flushed = dec.flush(max(1, max_bytes - len(body) + 1))
+            body += flushed
+            if len(body) > max_bytes:
+                raise ResponseTooLargeError(
+                    f"response exceeds {max_bytes} bytes", request=response.request
+                )
+    except zlib.error as exc:
+        raise httpx.DecodingError(str(exc), request=response.request) from exc
+    return body
+
+
+def _single_zlib_encoding(response: httpx.Response) -> tuple[int, bool] | None:
+    """Return ``(wbits, allow_raw_deflate)`` when Content-Encoding is single gzip/deflate."""
+    raw = response.headers.get("Content-Encoding", "").strip().lower()
+    if raw in ("gzip", "x-gzip"):
+        return (zlib.MAX_WBITS | 16, False)
+    if raw == "deflate":
+        return (zlib.MAX_WBITS, True)
+    return None
 
 
 def default_user_agents() -> list[str]:
@@ -179,13 +401,16 @@ class HttpClient:
         retry_profile: RetryProfileConfig | None = RetryProfile.HTTP_DEFAULT,
     ) -> None:
         self._user_agents = user_agents or default_user_agents()
+        self._timeout = timeout
         self._max_bytes = max_response_bytes
         self._retry_profile = retry_profile
+        limits = httpx.Limits(max_connections=10, max_keepalive_connections=5)
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout, connect=10.0),
-            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
+            limits=limits,
+            transport=_SafeAsyncTransport(limits=limits),
             follow_redirects=True,
-            event_hooks={"response": [_check_redirect]},
+            event_hooks={"request": [_on_request], "response": [_check_redirect]},
         )
 
     def _pick_ua(self) -> str:
@@ -232,23 +457,39 @@ class HttpClient:
             )
         )
 
+    async def _read_body_capped(self, response: httpx.Response) -> bytearray:
+        declared = response.headers.get("Content-Length")
+        if declared and declared.isdigit() and int(declared) > self._max_bytes:
+            raise ResponseTooLargeError(
+                f"response declares {declared} bytes", request=response.request
+            )
+        zlib_spec = _single_zlib_encoding(response)
+        if zlib_spec is not None:
+            wbits, allow_raw = zlib_spec
+            return await _read_zlib_capped(
+                response, self._max_bytes, wbits=wbits, allow_raw_deflate=allow_raw
+            )
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body += chunk
+            if len(body) > self._max_bytes:
+                raise ResponseTooLargeError(
+                    f"response exceeds {self._max_bytes} bytes", request=response.request
+                )
+        return body
+
     async def _send_capped(self, request: httpx.Request) -> httpx.Response:
         """Send ``request`` and buffer at most ``max_response_bytes`` of the body."""
-        response = await self._client.send(request, stream=True)
         try:
-            declared = response.headers.get("Content-Length")
-            if declared and declared.isdigit() and int(declared) > self._max_bytes:
-                raise ResponseTooLargeError(f"response declares {declared} bytes", request=request)
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                body += chunk
-                if len(body) > self._max_bytes:
-                    raise ResponseTooLargeError(
-                        f"response exceeds {self._max_bytes} bytes", request=request
-                    )
-        finally:
-            await response.aclose()
-        return _buffered_response(response, body, request)
+            async with asyncio.timeout(self._timeout):
+                response = await self._client.send(request, stream=True)
+                try:
+                    body = await self._read_body_capped(response)
+                finally:
+                    await response.aclose()
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout("response timed out", request=request) from exc
+        return _buffered_response(response, body, response.request)
 
     async def _send(self, send: Callable[[], Awaitable[httpx.Response]]) -> httpx.Response:
         if self._retry_profile is None:

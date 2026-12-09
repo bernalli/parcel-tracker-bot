@@ -105,3 +105,17 @@ def test_healthcheck_passes_on_existing_db(snippet: str, tmp_path: Path) -> None
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("snippet", _healthcheck_snippets())
+def test_healthcheck_treats_empty_database_path_as_default(snippet: str) -> None:
+    target_uri = Path("/app/data/bot.db").absolute().as_uri() + "?mode=ro"
+    probe = snippet.replace("sqlite3.connect(", "print(", 1).split(", uri=True")[0] + ")"
+    proc = subprocess.run(  # noqa: S603 — fixed interpreter, snippet comes from the repo
+        [sys.executable, "-c", probe],
+        env={"DATABASE_PATH": ""},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == target_uri

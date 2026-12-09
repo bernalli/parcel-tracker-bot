@@ -38,20 +38,20 @@ def env_clean(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 def test_missing_telegram_token_raises(env_clean: None) -> None:
     with pytest.raises(ConfigError, match="TELEGRAM_BOT_TOKEN"):
-        Config.from_env()
+        Config.from_env(load_dotenv_file=False)
 
 
 def test_missing_owner_id_raises(monkeypatch: pytest.MonkeyPatch, env_clean: None) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
     with pytest.raises(ConfigError, match="OWNER_ID"):
-        Config.from_env()
+        Config.from_env(load_dotenv_file=False)
 
 
 def test_minimal_valid_config(monkeypatch: pytest.MonkeyPatch, env_clean: None) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake_token")
     monkeypatch.setenv("OWNER_ID", "12345")
 
-    cfg = Config.from_env()
+    cfg = Config.from_env(load_dotenv_file=False)
 
     assert cfg.telegram_bot_token == "fake_token"
     assert cfg.owner_id == 12345
@@ -66,7 +66,7 @@ def test_allowed_user_ids_parses_csv(monkeypatch: pytest.MonkeyPatch, env_clean:
     monkeypatch.setenv("OWNER_ID", "1")
     monkeypatch.setenv("ALLOWED_USER_IDS", "111, 222 ,333")
 
-    cfg = Config.from_env()
+    cfg = Config.from_env(load_dotenv_file=False)
 
     assert cfg.allowed_user_ids == [111, 222, 333]
 
@@ -76,7 +76,7 @@ def test_quarantine_thresholds_parsed(monkeypatch: pytest.MonkeyPatch, env_clean
     monkeypatch.setenv("OWNER_ID", "1")
     monkeypatch.setenv("QUARANTINE_3FAIL_HOURS", "2")
 
-    cfg = Config.from_env()
+    cfg = Config.from_env(load_dotenv_file=False)
 
     assert cfg.quarantine_3fail_hours == 2
     assert cfg.quarantine_6fail_hours == 6  # default
@@ -160,4 +160,14 @@ def test_config_rate_limit_tracker_empty_name_raises_config_error(
     monkeypatch.setenv("OWNER_ID", "1")
     monkeypatch.setenv("RATE_LIMIT_TRACKER_", "5")
     with pytest.raises(ConfigError, match="tracker name"):
+        Config.from_env(load_dotenv_file=False)
+
+
+def test_config_invalid_log_level_raises_config_error(
+    monkeypatch: pytest.MonkeyPatch, env_clean: None
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")  # noqa: S105
+    monkeypatch.setenv("OWNER_ID", "1")
+    monkeypatch.setenv("LOG_LEVEL", "TRACE")
+    with pytest.raises(ConfigError, match="LOG_LEVEL"):
         Config.from_env(load_dotenv_file=False)
