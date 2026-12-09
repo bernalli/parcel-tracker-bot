@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gzip
+
 import httpx
 import pytest
 import respx
@@ -28,4 +30,18 @@ async def test_normal_body_round_trips() -> None:
         assert mock.calls[0].request.url.params["id"] == "RR123456789DE"
         r2 = await client.post("https://example.test/p", json={"x": 1})
         assert r2.status_code == 201 and r2.text == "created"
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_gzip_body_is_decoded_once() -> None:
+    client = HttpClient(timeout=5.0, max_response_bytes=1024)
+    async with respx.mock(base_url="https://example.test") as mock:
+        mock.post("/gz").respond(
+            200,
+            content=gzip.compress(b'{"ok": true}'),
+            headers={"Content-Encoding": "gzip", "Content-Type": "application/json"},
+        )
+        r = await client.post("https://example.test/gz", json=[{"number": "X"}])
+        assert r.json() == {"ok": True}
     await client.close()

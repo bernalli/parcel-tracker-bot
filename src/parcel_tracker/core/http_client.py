@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import random
 import re
 import socket
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, TypeAlias
 
 import httpx
 
@@ -28,6 +29,69 @@ _DEFAULT_USER_AGENTS: list[str] = [
 # Carrier pages are a few hundred KB at most; anything far larger is an error page
 # loop, a misbehaving upstream or an attack, and must not be buffered whole.
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+
+_ResponseBuilder: TypeAlias = Callable[[httpx.Response, bytearray, httpx.Request], httpx.Response]
+
+
+def _decoded_once(build: _ResponseBuilder) -> _ResponseBuilder:
+    """Stop httpx decoding an already-decoded body a second time.
+
+    ``aiter_bytes()`` decompresses the stream, but the original response still
+    carries ``Content-Encoding``; rebuilt with it, httpx would decode again and
+    fail. Only encoded responses are touched; plain ones pass through as is.
+
+    Parameters
+    ----------
+    build : _ResponseBuilder
+        Builds a buffered response from the streamed one and its decoded body.
+
+    Returns
+    -------
+    _ResponseBuilder
+        ``build``, with the encoding headers dropped from encoded responses.
+    """
+
+    @functools.wraps(build)
+    def wrapper(
+        response: httpx.Response, body: bytearray, request: httpx.Request
+    ) -> httpx.Response:
+        if "Content-Encoding" in response.headers:
+            response.headers = response.headers.copy()
+            del response.headers["Content-Encoding"]
+            response.headers.pop("Content-Length", None)
+        return build(response, body, request)
+
+    return wrapper
+
+
+@_decoded_once
+def _buffered_response(
+    response: httpx.Response, body: bytearray, request: httpx.Request
+) -> httpx.Response:
+    """Rebuild a closed streamed ``response`` around its buffered ``body``.
+
+    Parameters
+    ----------
+    response : httpx.Response
+        The streamed response, already read and closed.
+    body : bytearray
+        Its decoded body, within the size cap.
+    request : httpx.Request
+        The request that produced it.
+
+    Returns
+    -------
+    httpx.Response
+        A fully-read response with the same status, headers and extensions.
+    """
+    return httpx.Response(
+        status_code=response.status_code,
+        headers=response.headers,
+        content=bytes(body),
+        request=request,
+        extensions=response.extensions,
+    )
 
 
 class ResponseTooLargeError(httpx.RequestError):
@@ -184,13 +248,7 @@ class HttpClient:
                     )
         finally:
             await response.aclose()
-        return httpx.Response(
-            status_code=response.status_code,
-            headers=response.headers,
-            content=bytes(body),
-            request=request,
-            extensions=response.extensions,
-        )
+        return _buffered_response(response, body, request)
 
     async def _send(self, send: Callable[[], Awaitable[httpx.Response]]) -> httpx.Response:
         if self._retry_profile is None:

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Carriers that send compressed (gzip) responses, 17track included, failed every
+  lookup with "incorrect header check", and the parcel showed as not found. The
+  HTTP client decoded the body twice; compressed responses are now decoded once,
+  and plain responses are unchanged.
+
 ## [0.4.1] — 2026-11-06
 
 ### Fixed
