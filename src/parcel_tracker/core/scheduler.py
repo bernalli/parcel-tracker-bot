@@ -806,7 +806,10 @@ async def _maybe_render_map(
     carrier = new_events[-1].carrier if new_events else history[0].carrier
     mode = infer_transport_mode(carrier, desc)
     try:
-        return await asyncio.to_thread(map_renderer.render_route, waypoints, mode=mode)
+        rendered: bytes | None = await asyncio.to_thread(
+            map_renderer.render_route, waypoints, mode=mode
+        )
+        return rendered
     except Exception:  # noqa: BLE001 — map is best-effort; never block the notification
         logger.warning("route map render failed", exc_info=True)
         return None
